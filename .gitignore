@@ -10,3 +10,4 @@ qq-export-*/
 out/
 .venv/
 *.tsv
+desktop/target/

@@ -64,6 +64,38 @@ If you want a specific account/data directory:
 QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 ```
 
+## Desktop GUI (Rust, cross-platform)
+
+`desktop/` is a self-contained Rust + `egui` app that implements the same
+pipeline natively — no Python, no system SQLCipher, no external `sqlite3`:
+
+- pure-Rust SQLCipher page decryption (AES-256-CBC, HMAC-SHA1, PBKDF2-HMAC-SHA512);
+- frozen snapshot (SIGSTOP / SuspendThread) + WAL replay;
+- key recovery by scanning QQ process memory (Linux `/proc`, Windows `ReadProcessMemory`);
+- group list, date range, search box, per-day/per-kind/per-sender stats,
+  one-click **TXT / JSON / HTML** export.
+
+```bash
+cd desktop
+cargo build --release
+
+./target/release/qqnt-desktop                    # GUI
+./target/release/qqnt-desktop --cli --list-groups
+./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-03
+```
+
+**Windows**: prebuilt `qqnt-desktop.exe` is produced by the `desktop`
+GitHub Actions workflow on every tag/release; or build it yourself with
+`cargo build --release` (MSVC toolchain). The tool auto-detects
+`Documents\Tencent Files\...\nt_db`, or you can pick the folder in the GUI.
+
+Quick crypto self-check (no full export needed):
+
+```bash
+./target/release/qqnt-desktop --cli --probe ~/.config/QQ/nt_qq_*/nt_db/settings.db --key-file ~/.qqnt-key
+# probe ok: decrypted 4 pages, sqlite_master objects=3
+```
+
 ## What the outputs look like
 
 `messages.txt`

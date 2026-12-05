@@ -1,0 +1,174 @@
+//! qqnt-desktop: cross-platform GUI/CLI for reading LinuxQQ / QQNT chat history
+//! from the local SQLCipher databases, without modifying QQ.
+
+mod app;
+mod crypto;
+mod dbmod;
+mod export;
+mod keyfind;
+mod model;
+mod wire;
+
+use crate::model::Stats;
+use std::path::PathBuf;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--cli") {
+        if let Err(e) = run_cli(&args) {
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+    if let Err(e) = app::run() {
+        eprintln!("failed to start GUI: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn print_help() {
+    println!(
+        "qqnt-desktop {}\n\n\
+GUI:\n  qqnt-desktop\n\n\
+CLI:\n  qqnt-desktop --cli [--db-dir DIR] [--key-file FILE] [--group ID]\n\
+      [--start YYYY-MM-DD] [--out DIR] [--work DIR] [--list-groups]\n\n\
+Notes:\n\
+  * --db-dir defaults to auto-detected QQNT nt_db directory.\n\
+  * The key is read from --key-file, ~/.qqnt-key, or extracted from QQ memory.\n\
+  * The QQ client is paused (SIGSTOP) for ~1s while taking the snapshot.\n",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn arg_value(args: &[String], name: &str) -> Option<String> {
+    let pos = args.iter().position(|a| a == name)?;
+    args.get(pos + 1).cloned()
+}
+
+fn run_cli(args: &[String]) -> Result<(), String> {
+    let mut log = |s: String| println!("[qqnt] {}", s);
+
+    if let Some(settings) = arg_value(args, "--probe") {
+        return run_probe(&PathBuf::from(settings), arg_value(args, "--key-file").map(PathBuf::from));
+    }
+
+    let db_dir = match arg_value(args, "--db-dir") {
+        Some(p) => PathBuf::from(p),
+        None => dbmod::detect_nt_db().ok_or("could not auto-detect the QQNT nt_db directory; pass --db-dir")?,
+    };
+    log(format!("database dir: {}", db_dir.display()));
+    let work = match arg_value(args, "--work") {
+        Some(p) => PathBuf::from(p),
+        None => dirs::cache_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("qqnt-desktop/work"),
+    };
+    let key_file = arg_value(args, "--key-file").map(PathBuf::from);
+    let out_dir = arg_value(args, "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("qqnt-export"));
+
+    let snap = dbmod::snapshot(&db_dir, &work, &mut log)?;
+    let key = keyfind::resolve_key(key_file.as_deref(), Some(&snap.settings), &mut log)?;
+    let (nt_plain, gi_plain) = dbmod::decrypt_all(&snap, &work, &key, &mut log)?;
+    let groups = dbmod::load_groups(&gi_plain)?;
+
+    if args.iter().any(|a| a == "--list-groups") {
+        println!("{} groups:", groups.len());
+        for g in &groups {
+            println!("{:>12}  {}", g.id, g.name);
+        }
+        return Ok(());
+    }
+
+    let group: i64 = arg_value(args, "--group")
+        .ok_or("--group is required (or use --list-groups)")?
+        .parse()
+        .map_err(|_| "--group must be a number".to_string())?;
+    let start_str = arg_value(args, "--start")
+        .unwrap_or_else(|| (chrono::Local::now().date_naive() - chrono::Duration::days(7)).format("%Y-%m-%d").to_string());
+    let start_ts = {
+        use chrono::TimeZone;
+        let d = chrono::NaiveDate::parse_from_str(&start_str, "%Y-%m-%d")
+            .map_err(|_| "--start must be YYYY-MM-DD".to_string())?;
+        chrono::Local
+            .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
+            .single()
+            .ok_or("bad local time")?
+            .timestamp()
+    };
+
+    let name = groups
+        .iter()
+        .find(|g| g.id == group)
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| group.to_string());
+    log(format!("exporting group {} ({}) from {}", group, name, start_str));
+    let msgs = dbmod::load_messages(&nt_plain, group, start_ts, &mut log)?;
+    let stats = Stats::from(&msgs);
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let base = out_dir.join(format!("{}_{}", group, sanitize(&name)));
+    export::write_txt(&msgs, &base.with_extension("txt"))?;
+    export::write_json(&msgs, &base.with_extension("json"))?;
+    export::write_html(&msgs, &base.with_extension("html"), &name, &stats, group)?;
+    export::write_stats(&stats, &base.with_extension("stats.json"))?;
+    println!(
+        "done: {} messages, {} senders, {} days -> {}",
+        stats.total,
+        stats.senders,
+        stats.days.len(),
+        out_dir.display()
+    );
+    Ok(())
+}
+
+/// Fast crypto self-check: strip the header of settings.db, decrypt, open with SQLite.
+fn run_probe(settings: &std::path::Path, key_file: Option<PathBuf>) -> Result<(), String> {
+    let data = std::fs::read(settings).map_err(|e| format!("read {}: {}", settings.display(), e))?;
+    if data.len() <= 1024 {
+        return Err("file too small".into());
+    }
+    let tmp = std::env::temp_dir().join("qqnt-desktop-probe");
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let clear = tmp.join("settings.clear.db");
+    std::fs::write(&clear, &data[1024..]).map_err(|e| e.to_string())?;
+    let key = match key_file {
+        Some(p) => dbmod::read_key_file(&p)?,
+        None => {
+            let home_key = dirs::home_dir().unwrap_or_default().join(".qqnt-key");
+            dbmod::read_key_file(&home_key)?
+        }
+    };
+    let plain = tmp.join("settings.plain.db");
+    let (pages, bad) = crypto::decrypt_db(&clear, &plain, &key, &mut |_, _| {})?;
+    let conn = rusqlite::Connection::open_with_flags(
+        &plain,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    println!("probe ok: decrypted {} pages ({} bad), sqlite_master objects={}", pages, bad, count);
+    Ok(())
+}
+
+fn sanitize(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_alphanumeric() || c == '-' || c == '_' {
+            out.push(c);
+        } else if c.is_whitespace() {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("group");
+    }
+    out
+}

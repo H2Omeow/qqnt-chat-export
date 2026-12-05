@@ -1,0 +1,186 @@
+//! SQLCipher 4 (QQNT variant) page crypto, implemented in pure Rust.
+//!
+//! Verified page layout (4096-byte pages):
+//!   pages > 1: [ ciphertext 0..4048 ][ iv 4048..4064 ][ hmac-sha1 4064..4084 ][ 12 unused ]
+//!   page 1   : same, but ciphertext starts at 16 and the 16-byte SQLite header
+//!              is stored in clear; HMAC input also starts at offset 16.
+//! HMAC input = page[start..4064] || pgno.to_le_bytes();  AES-256-CBC, no padding.
+//! Keys: PBKDF2-HMAC-SHA512(pass, salt, 4000) -> enc key;
+//!       PBKDF2-HMAC-SHA512(enc, salt^0x3a, 2) -> hmac key.
+
+use aes::Aes256;
+use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
+use hmac::{Hmac, Mac};
+use pbkdf2::pbkdf2_hmac;
+use sha1::Sha1;
+use sha2::Sha512;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use subtle::ConstantTimeEq;
+
+pub const PAGE: usize = 4096;
+pub const CIPHER_END: usize = 4048;
+pub const IV_END: usize = 4064;
+pub const MAC_END: usize = 4084;
+
+#[derive(Clone, Debug)]
+pub struct Keys {
+    pub enc: [u8; 32],
+    pub mac: [u8; 32],
+}
+
+pub fn derive_keys(pass: &[u8], salt: &[u8]) -> Keys {
+    let mut enc = [0u8; 32];
+    pbkdf2_hmac::<Sha512>(pass, salt, 4000, &mut enc);
+    let mut salt2 = salt.to_vec();
+    for b in salt2.iter_mut() {
+        *b ^= 0x3a;
+    }
+    let mut mac = [0u8; 32];
+    pbkdf2_hmac::<Sha512>(&enc, &salt2, 2, &mut mac);
+    Keys { enc, mac }
+}
+
+/// Decrypt one 4096-byte page. `pgno` is the 1-based page number.
+pub fn decrypt_page(page: &[u8], pgno: u32, keys: &Keys) -> Result<Vec<u8>, String> {
+    if page.len() != PAGE {
+        return Err(format!("page {}: bad length {}", pgno, page.len()));
+    }
+    let header = if pgno == 1 { 16 } else { 0 };
+
+    let mut mac = Hmac::<Sha1>::new_from_slice(&keys.mac).map_err(|e| e.to_string())?;
+    mac.update(&page[header..IV_END]);
+    mac.update(&pgno.to_le_bytes());
+    let calc = mac.finalize().into_bytes();
+    let stored = &page[IV_END..MAC_END];
+    if !bool::from(calc.as_slice().ct_eq(stored)) {
+        return Err(format!("page {}: hmac check failed", pgno));
+    }
+
+    let iv = &page[CIPHER_END..IV_END];
+    let ct = &page[header..CIPHER_END];
+    let dec = cbc::Decryptor::<Aes256>::new((&keys.enc).into(), iv.into());
+    let pt = dec
+        .decrypt_padded_vec_mut::<NoPadding>(ct)
+        .map_err(|e| format!("page {}: decrypt failed: {}", pgno, e))?;
+    if pt.len() != CIPHER_END - header {
+        return Err(format!("page {}: unexpected plaintext size", pgno));
+    }
+    let mut out = vec![0u8; PAGE];
+    if pgno == 1 {
+        out[..16].copy_from_slice(b"SQLite format 3\0");
+    }
+    out[header..CIPHER_END].copy_from_slice(&pt);
+    Ok(out)
+}
+
+/// Quick key check against the stripped `settings.db` (page 1 must contain a SQLite header).
+pub fn verify_key(salt: &[u8], page1: &[u8], pass: &[u8]) -> bool {
+    if page1.len() < PAGE {
+        return false;
+    }
+    let keys = derive_keys(pass, salt);
+    match decrypt_page(&page1[..PAGE], 1, &keys) {
+        Ok(p) => p.starts_with(b"SQLite format 3\0"),
+        Err(_) => false,
+    }
+}
+
+pub fn read_salt(path: &Path) -> Result<[u8; 16], String> {
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut salt = [0u8; 16];
+    f.read_exact(&mut salt).map_err(|e| e.to_string())?;
+    Ok(salt)
+}
+
+/// Decrypt a whole stripped SQLCipher database into a plain SQLite file.
+pub fn decrypt_db(
+    src: &Path,
+    dst: &Path,
+    pass: &[u8],
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(u64, u64), String> {
+    let total = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
+    if total == 0 || total % PAGE as u64 != 0 {
+        return Err(format!(
+            "database size {} is not a multiple of {} (is this a stripped .db?)",
+            total, PAGE
+        ));
+    }
+    let pages = total / PAGE as u64;
+    let salt = read_salt(src)?;
+    let keys = derive_keys(pass, &salt);
+
+    let mut input = std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(src).map_err(|e| e.to_string())?);
+    let out_file = std::fs::File::create(dst).map_err(|e| e.to_string())?;
+    let mut out = std::io::BufWriter::with_capacity(8 << 20, out_file);
+
+    let mut buf = vec![0u8; PAGE];
+    let zeros = vec![0u8; PAGE];
+    let mut bad = 0u64;
+    for pgno in 1..=pages as u32 {
+        input.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        // Untouched ("never used") pages are stored as all-zero bytes by SQLcipher.
+        if buf.iter().all(|&b| b == 0) {
+            out.write_all(&zeros).map_err(|e| e.to_string())?;
+        } else {
+            match decrypt_page(&buf, pgno, &keys) {
+                Ok(plain) => out.write_all(&plain).map_err(|e| e.to_string())?,
+                Err(e) => {
+                    // A single corrupt/unused page must not abort the whole export;
+                    // SQLite itself only reads pages it actually needs.
+                    bad += 1;
+                    if bad <= 5 {
+                        eprintln!("warning: page {}: {} (kept as zeros)", pgno, e);
+                    }
+                    out.write_all(&zeros).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        if pgno % 2048 == 0 || pgno as u64 == pages {
+            progress(pgno as u64, pages);
+        }
+    }
+    out.flush().map_err(|e| e.to_string())?;
+
+    // sanity: page 1 must look like SQLite
+    let mut f = std::fs::File::open(dst).map_err(|e| e.to_string())?;
+    let mut hdr = [0u8; 100];
+    f.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    if &hdr[..16] != b"SQLite format 3\0" {
+        return Err("decrypted page 1 has no SQLite header (wrong key?)".into());
+    }
+    Ok((pages, bad))
+}
+
+/// Re-encrypt is not needed; but keep a helper to test one page round-trip in tests.
+#[allow(dead_code)]
+pub fn read_page(path: &Path, pgno: u64) -> Result<Vec<u8>, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    f.seek(SeekFrom::Start((pgno - 1) * PAGE as u64))
+        .map_err(|e| e.to_string())?;
+    let mut page = vec![0u8; PAGE];
+    f.read_exact(&mut page).map_err(|e| e.to_string())?;
+    Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_hmac_is_rejected() {
+        let keys = derive_keys(b"0123456789abcdef", &[7u8; 16]);
+        let page = vec![0xabu8; PAGE];
+        assert!(decrypt_page(&page, 2, &keys).is_err());
+    }
+
+    #[test]
+    fn key_derivation_is_deterministic() {
+        let a = derive_keys(b"abcdefgh12345678", &[1u8; 16]);
+        let b = derive_keys(b"abcdefgh12345678", &[1u8; 16]);
+        assert_eq!(a.enc, b.enc);
+        assert_eq!(a.mac, b.mac);
+        assert_ne!(a.enc, derive_keys(b"abcdefgh12345679", &[1u8; 16]).enc);
+    }
+}

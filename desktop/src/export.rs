@@ -1,0 +1,156 @@
+//! Exporters: TXT (day sections), JSON, self-contained HTML, stats.
+
+use crate::model::{Msg, Stats};
+use std::path::Path;
+
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{:.0} {}", v, UNITS[i])
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn write_txt(messages: &[Msg], path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut w = std::io::BufWriter::new(f);
+    let mut day = String::new();
+    for m in messages {
+        if m.day() != day {
+            day = m.day();
+            writeln!(w, "\n=== {} ===", day).map_err(|e| e.to_string())?;
+        }
+        writeln!(w, "[{}] {}: {}", m.time(), m.sender(), m.display_text()).map_err(|e| e.to_string())?;
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn write_json(messages: &[Msg], path: &Path) -> Result<(), String> {
+    let arr: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "ts": m.ts,
+                "day": m.day(),
+                "time": m.time(),
+                "direction": m.dir,
+                "uid": m.uid,
+                "qq": m.qq,
+                "card": m.card,
+                "nick": m.nick,
+                "sender": m.sender(),
+                "seq": m.seq,
+                "reply_seq": m.reply_seq,
+                "text": m.display_text(),
+                "parts": m.parts,
+            })
+        })
+        .collect();
+    let data = serde_json::to_string_pretty(&arr).map_err(|e| e.to_string())?;
+    std::fs::write(path, data).map_err(|e| e.to_string())
+}
+
+pub fn write_stats(stats: &Stats, path: &Path) -> Result<(), String> {
+    let data = serde_json::to_string_pretty(stats).map_err(|e| e.to_string())?;
+    std::fs::write(path, data).map_err(|e| e.to_string())
+}
+
+pub fn write_html(
+    messages: &[Msg],
+    path: &Path,
+    title: &str,
+    stats: &Stats,
+    group_id: i64,
+) -> Result<(), String> {
+    let mut s = String::with_capacity(messages.len() * 220 + 8192);
+    s.push_str("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
+    s.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    s.push_str(&format!("<title>{} · {}</title>", escape(title), group_id));
+    s.push_str(
+        r#"<style>
+:root{--bg:#f7f7f9;--card:#fff;--text:#1f2328;--muted:#6b7280;--me:#2f6fed;--line:#e5e7eb}
+@media (prefers-color-scheme:dark){:root{--bg:#16181d;--card:#20232a;--text:#e6e8ee;--muted:#98a1b3;--me:#6aa2ff;--line:#2e323c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 -apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line);padding:14px 20px}
+h1{margin:0;font-size:18px}
+.meta{color:var(--muted);font-size:13px;margin-top:4px}
+main{max-width:960px;margin:0 auto;padding:18px 20px 80px}
+.day{margin:26px 0 8px;font-weight:600;color:var(--muted);border-bottom:1px dashed var(--line);padding-bottom:6px}
+.msg{display:flex;gap:10px;padding:6px 10px;border-radius:8px}
+.msg:hover{background:color-mix(in srgb,var(--card) 70%,transparent)}
+.msg.me{background:color-mix(in srgb,var(--me) 7%,transparent)}
+.t{color:var(--muted);font-variant-numeric:tabular-nums;font-size:13px;flex:0 0 72px;padding-top:2px}
+.who{flex:0 0 130px;color:var(--me);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.who.sys{color:var(--muted);font-weight:400}
+.txt{white-space:pre-wrap;word-break:break-word;flex:1}
+.search{width:100%;margin-top:8px;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text)}
+.hide{display:none}
+</style></head><body>"#,
+    );
+    s.push_str("<header><h1>");
+    s.push_str(&escape(title));
+    s.push_str(&format!("（{}）", group_id));
+    s.push_str("</h1><div class=\"meta\">");
+    s.push_str(&escape(&format!(
+        "{} 条消息 · {} 人 · {} 天 · 导出时间 {}",
+        stats.total,
+        stats.senders,
+        stats.days.len(),
+        chrono::Local::now().format("%Y-%m-%d %H:%M")
+    )));
+    s.push_str("</div><input class=\"search\" id=\"q\" placeholder=\"搜索消息内容或昵称…\"></header><main id=\"list\">");
+
+    let mut day = String::new();
+    for m in messages {
+        if m.day() != day {
+            day = m.day();
+            s.push_str(&format!("<div class=\"day\">{}</div>", day));
+        }
+        let text = m.display_text();
+        let cls = if m.dir == 1 || m.dir == 2 { "msg me" } else { "msg" };
+        let is_sys = m.parts.iter().all(|p| p.kind == "system");
+        s.push_str(&format!("<div class=\"{}\" data-text=\"{}::{}>\"><span class=\"t\">{}</span>",
+            cls, escape(m.sender()), escape(&text), escape(&m.time())));
+        s.push_str(&format!(
+            "<span class=\"who{}\">{}</span><span class=\"txt\">{}</span></div>",
+            if is_sys { " sys" } else { "" },
+            escape(m.sender()),
+            escape(&text)
+        ));
+    }
+    s.push_str("</main><script>");
+    s.push_str(
+        r#"const q=document.getElementById('q'),list=document.getElementById('list');
+q.addEventListener('input',()=>{const v=q.value.trim().toLowerCase();
+document.querySelectorAll('.msg').forEach(el=>{el.classList.toggle('hide',v&&!el.dataset.text.toLowerCase().includes(v));});
+document.querySelectorAll('.day').forEach(el=>{let n=el.nextElementSibling;let any=false;while(n&&n.classList.contains('msg')){if(!n.classList.contains('hide'))any=true;n=n.nextElementSibling;}el.classList.toggle('hide',!any);});});
+"#,
+    );
+    s.push_str("</script></body></html>");
+    std::fs::write(path, s).map_err(|e| e.to_string())
+}

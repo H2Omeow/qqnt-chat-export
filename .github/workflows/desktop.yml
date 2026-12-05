@@ -1,0 +1,76 @@
+name: desktop
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: build-${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+            bin: qqnt-desktop
+          - os: windows-latest
+            name: windows-x86_64
+            bin: qqnt-desktop.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: System dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev pkg-config
+
+      - name: cargo test
+        run: cargo test --manifest-path desktop/Cargo.toml
+
+      - name: cargo build (release)
+        run: cargo build --release --manifest-path desktop/Cargo.toml
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: qqnt-desktop-${{ matrix.name }}
+          path: desktop/target/release/${{ matrix.bin }}
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Package assets
+        run: |
+          cd artifacts
+          for d in */; do
+            name="${d%/}"
+            if compgen -G "$d*.exe" > /dev/null; then
+              (cd "$d" && zip -q -r "../${name}.zip" .)
+            else
+              (cd "$d" && tar czf "../${name}.tar.gz" .)
+            fi
+          done
+          ls -la
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip
+          generate_release_notes: true

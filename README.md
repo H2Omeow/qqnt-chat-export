@@ -48,7 +48,7 @@ cd qqnt-chat-export
 QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 ```
 
-## 桌面 GUI（Rust，跨平台，v0.4.0 起支持媒体/预览/增量）
+## 桌面 GUI（Rust，跨平台；v0.5.0 起支持过滤/中英切换/退出清理）
 
 `desktop/` 是独立的 Rust + `egui` 程序，同样的流程纯原生实现——不需要 Python、不需要系统 SQLCipher、不调用外部 `sqlite3`：
 
@@ -60,6 +60,9 @@ QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 - **图片预览**：点击消息，右侧面板显示详情与原图预览；
 - **增量导出**：勾选「增量（接上次）」或 CLI `--since-last`，只导出上次之后的新消息；
 - **只导出筛选结果**：搜索框过滤后勾选导出，只输出命中消息；
+- **过滤**：内容/昵称搜索（可切正则）、起始+结束日期、按类型勾选（文本/图片表情/语音视频/文件/系统/其它）；
+- **界面中英切换**（左下角「English UI」）、解析失败统计（`stats.json` 的 `unknown`、HTML 顶部提示）；
+- **退出时清理**：勾选后关闭窗口自动删除解密副本；
 - 解密后只保留明文副本（`nt_msg.db` 约 2 GB），加密副本立即删除；侧栏有「清理临时文件」按钮。
 
 ```bash
@@ -72,9 +75,11 @@ cargo build --release
 ./target/release/qqnt-desktop --cli --friend 42 --start 2026-12-03   # 会话 ID 见 --list-chats
 ./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-01 --since-last
 ./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-01 --like 卫戍 --no-media
+./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-01 --end 2026-12-03 --type image
+./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-01 --like "卫戍|发牌" --regex
 ```
 
-`--since-last` 会在 `~/.config/qqnt-export/state.json` 里记录每个会话最后导出的时间戳；`--like` 只导出包含该文字的消息；`--no-media` 跳过媒体复制。
+`--since-last` 会在 `~/.config/qqnt-export/state.json` 里记录每个会话最后导出的时间戳；`--like` 只导出包含该文字的消息（加 `--regex` 按正则匹配）；`--end` 截止日期（含当天）；`--type` 只导出含指定类型段的消息（`text/image/voice/video/file/system/other`）；`--no-media` 跳过媒体复制。
 
 GUI 使用步骤：点「检测 QQ 数据目录」→「准备数据」（快照+解密+读会话列表）→ 左侧选群/好友 → 选起始日期 →「加载消息」→ 搜索/查看（点消息看右侧预览）→「导出 TXT / JSON / HTML」。
 

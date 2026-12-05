@@ -107,13 +107,18 @@ fn scan_for_nt_db(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth == 0 {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(root) else { return };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if !p.is_dir() {
             continue;
         }
-        let name = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
         if name == "nt_db" {
             if looks_like_nt_db(&p) && !out.contains(&p) {
                 out.push(p);
@@ -154,9 +159,12 @@ impl QqPause {
                     let name = e.file_name();
                     let name = name.to_string_lossy();
                     if let Ok(pid) = name.parse::<u32>() {
-                        let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
+                        let comm =
+                            std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
                         // Only pause our own QQ processes (root's NapCat QQ can't be signalled anyway).
-                        let mine = std::fs::metadata(e.path()).map(|m| Some(m.uid()) == my_uid).unwrap_or(false);
+                        let mine = std::fs::metadata(e.path())
+                            .map(|m| Some(m.uid()) == my_uid)
+                            .unwrap_or(false);
                         if comm.trim() == "qq" && mine {
                             pids.push(pid);
                         }
@@ -251,7 +259,10 @@ fn replay_wal(db: &Path, wal_path: &Path) -> Result<(usize, u64), String> {
     if meta.len() < 32 {
         return Ok((0, 0));
     }
-    let mut wal = std::io::BufReader::with_capacity(4 << 20, std::fs::File::open(wal_path).map_err(|e| e.to_string())?);
+    let mut wal = std::io::BufReader::with_capacity(
+        4 << 20,
+        std::fs::File::open(wal_path).map_err(|e| e.to_string())?,
+    );
     let mut header = [0u8; 32];
     wal.read_exact(&mut header).map_err(|e| e.to_string())?;
     if header[0] != 0x37 || header[1] != 0x7f || header[2] != 0x06 {
@@ -261,14 +272,18 @@ fn replay_wal(db: &Path, wal_path: &Path) -> Result<(usize, u64), String> {
     let rd_u32 = |b: &[u8], off: usize| u32::from_be_bytes(b[off..off + 4].try_into().unwrap());
     let page_size = {
         let v = rd_u32(&header, 8) as usize;
-        if v == 0 { 4096 } else { v }
+        if v == 0 {
+            4096
+        } else {
+            v
+        }
     };
     let salt1 = rd_u32(&header, 16);
     let salt2 = rd_u32(&header, 20);
     let mut state = (rd_u32(&header, 24), rd_u32(&header, 28));
 
     let mut committed: Vec<(u32, Vec<u8>)> = Vec::new();
-    
+
     let mut fh = [0u8; 24];
     loop {
         if wal.read_exact(&mut fh).is_err() {
@@ -306,7 +321,8 @@ fn replay_wal(db: &Path, wal_path: &Path) -> Result<(usize, u64), String> {
         .map_err(|e| e.to_string())?;
     let size = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     if max_pg * page_size as u64 > size {
-        file.set_len(max_pg * page_size as u64).map_err(|e| e.to_string())?;
+        file.set_len(max_pg * page_size as u64)
+            .map_err(|e| e.to_string())?;
     }
     for (pgno, page) in &committed {
         file.seek(SeekFrom::Start((*pgno as u64 - 1) * page_size as u64))
@@ -322,12 +338,21 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// Take a frozen snapshot of `db_dir` into `work`, stripping headers and replaying WAL.
-pub fn snapshot(db_dir: &Path, work: &Path, log: &mut dyn FnMut(String)) -> Result<Snapshot, String> {
+pub fn snapshot(
+    db_dir: &Path,
+    work: &Path,
+    log: &mut dyn FnMut(String),
+) -> Result<Snapshot, String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     let guard = QqPause::new();
     std::thread::sleep(std::time::Duration::from_millis(120));
 
-    let names = ["nt_msg.db", "group_info.db", "profile_info.db", "settings.db"];
+    let names = [
+        "nt_msg.db",
+        "group_info.db",
+        "profile_info.db",
+        "settings.db",
+    ];
     let mut outs: Vec<PathBuf> = Vec::new();
     for name in names {
         let src = db_dir.join(name);
@@ -340,7 +365,10 @@ pub fn snapshot(db_dir: &Path, work: &Path, log: &mut dyn FnMut(String)) -> Resu
         }
         let dst = work.join(format!("{}.clear.db", name.trim_end_matches(".db")));
         let bytes = copy_stripped(&src, &dst)?;
-        let (applied, max_pg) = replay_wal(&dst, &db_dir.join(format!("{}.db-wal", name.trim_end_matches(".db"))))?;
+        let (applied, max_pg) = replay_wal(
+            &dst,
+            &db_dir.join(format!("{}.db-wal", name.trim_end_matches(".db"))),
+        )?;
         log(format!(
             "{}: {} bytes stripped, wal applied={} max_page={}",
             name, bytes, applied, max_pg
@@ -439,7 +467,11 @@ pub fn load_chats(
             "SELECT \"40030\", count(*), max(\"40050\") FROM group_msg_table GROUP BY \"40030\"",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
             }) {
                 for (id, c, ts) in rows.flatten() {
                     group_stats.insert(id, (c, ts.unwrap_or(0)));
@@ -459,7 +491,10 @@ pub fn load_chats(
             match conn.prepare(sql) {
                 Ok(mut stmt) => {
                     let rows = stmt.query_map([], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1).unwrap_or_default()))
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1).unwrap_or_default(),
+                        ))
                     });
                     if let Ok(rows) = rows {
                         for r in rows.flatten() {
@@ -477,7 +512,13 @@ pub fn load_chats(
         }
         for (id, name) in groups {
             let (count, last_ts) = group_stats.get(&id).copied().unwrap_or((0, 0));
-            out.push(Chat { id, kind: ChatKind::Group, name, count, last_ts });
+            out.push(Chat {
+                id,
+                kind: ChatKind::Group,
+                name,
+                count,
+                last_ts,
+            });
         }
     }
 
@@ -485,9 +526,9 @@ pub fn load_chats(
     let mut names: std::collections::HashMap<String, String> = Default::default();
     if profile_plain.exists() {
         if let Ok(conn) = open_ro(profile_plain) {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT \"1000\", \"1001\", \"1002\", \"20002\" FROM profile_info_v6",
-            ) {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT \"1000\", \"1001\", \"1002\", \"20002\" FROM profile_info_v6")
+            {
                 if let Ok(rows) = stmt.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -527,11 +568,20 @@ pub fn load_chats(
                 ))
             }) {
                 for (conv, uid, count, last_ts) in rows.flatten() {
-                    let name = names
-                        .get(&uid)
-                        .cloned()
-                        .unwrap_or_else(|| if uid.is_empty() { format!("会话 {}", conv) } else { uid.clone() });
-                    out.push(Chat { id: conv, kind: ChatKind::Friend, name, count, last_ts });
+                    let name = names.get(&uid).cloned().unwrap_or_else(|| {
+                        if uid.is_empty() {
+                            format!("会话 {}", conv)
+                        } else {
+                            uid.clone()
+                        }
+                    });
+                    out.push(Chat {
+                        id: conv,
+                        kind: ChatKind::Friend,
+                        name,
+                        count,
+                        last_ts,
+                    });
                 }
             }
         }
@@ -564,9 +614,7 @@ pub fn load_messages(
          WHERE {}=?1 AND \"40050\">=?2 ORDER BY \"40050\",\"40003\"",
         table, filter
     );
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("prepare: {}", e))?;
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("prepare: {}", e))?;
     let mut rows = stmt
         .query(rusqlite::params![chat.id, start_ts])
         .map_err(|e| format!("query: {}", e))?;
@@ -577,7 +625,12 @@ pub fn load_messages(
                 row.get::<_, Option<String>>(i)
                     .ok()
                     .flatten()
-                    .or_else(|| row.get::<_, Option<i64>>(i).ok().flatten().map(|v| v.to_string()))
+                    .or_else(|| {
+                        row.get::<_, Option<i64>>(i)
+                            .ok()
+                            .flatten()
+                            .map(|v| v.to_string())
+                    })
                     .unwrap_or_default()
             })
             .collect();
@@ -597,8 +650,11 @@ pub fn load_messages(
 pub fn data_size(db_dir: &Path) -> u64 {
     let mut total = 0u64;
     for name in [
-        "nt_msg.db", "nt_msg.db-wal",
-        "group_info.db", "profile_info.db", "settings.db",
+        "nt_msg.db",
+        "nt_msg.db-wal",
+        "group_info.db",
+        "profile_info.db",
+        "settings.db",
     ] {
         if let Ok(m) = std::fs::metadata(db_dir.join(name)) {
             total += m.len();

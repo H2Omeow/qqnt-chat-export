@@ -102,7 +102,7 @@ fn media_md5(f: &[(u64, u8, WireVal)]) -> Option<String> {
         }
         return Some(out);
     }
-    let s = String::from_utf8_lossy(&b).trim().to_ascii_lowercase();
+    let s = String::from_utf8_lossy(b).trim().to_ascii_lowercase();
     if s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
         Some(s)
     } else {
@@ -118,7 +118,11 @@ pub fn decode_content(blob: &[u8]) -> Part {
     let filename = wire::bytes_of(&f, 45402).and_then(wire::as_text);
 
     let mut p = match ctype {
-        1 => Part { kind: "text".into(), text: text.unwrap_or_default(), ..Default::default() },
+        1 => Part {
+            kind: "text".into(),
+            text: text.unwrap_or_default(),
+            ..Default::default()
+        },
         2 => Part {
             kind: "image".into(),
             text: match filename.clone() {
@@ -136,7 +140,11 @@ pub fn decode_content(blob: &[u8]) -> Part {
             let dur = wire::varint_of(&f, 45906).unwrap_or(0);
             Part {
                 kind: "voice".into(),
-                text: if dur > 0 { format!("[语音 {}s]", dur) } else { "[语音]".into() },
+                text: if dur > 0 {
+                    format!("[语音 {}s]", dur)
+                } else {
+                    "[语音]".into()
+                },
                 ..Default::default()
             }
         }
@@ -149,8 +157,14 @@ pub fn decode_content(blob: &[u8]) -> Part {
             ..Default::default()
         },
         6 => {
-            let face = wire::bytes_of(&f, 47602).and_then(wire::as_text).unwrap_or_default();
-            Part { kind: "face".into(), text: format!("[表情]{}", face), ..Default::default() }
+            let face = wire::bytes_of(&f, 47602)
+                .and_then(wire::as_text)
+                .unwrap_or_default();
+            Part {
+                kind: "face".into(),
+                text: format!("[表情]{}", face),
+                ..Default::default()
+            }
         }
         7 => {
             let quoted = wire::bytes_of(&f, 47423)
@@ -179,7 +193,11 @@ pub fn decode_content(blob: &[u8]) -> Part {
             text: text_of(&f, 47713).unwrap_or_default(),
             ..Default::default()
         },
-        9 => Part { kind: "redpacket".into(), text: "[红包/钱包]".into(), ..Default::default() },
+        9 => Part {
+            kind: "redpacket".into(),
+            text: "[红包/钱包]".into(),
+            ..Default::default()
+        },
         10 => {
             let brief = wire::bytes_of(&f, 47901)
                 .and_then(wire::as_text)
@@ -192,15 +210,31 @@ pub fn decode_content(blob: &[u8]) -> Part {
                         .to_string()
                 })
                 .unwrap_or_default();
-            Part { kind: "forward".into(), text: format!("[合并转发] {}", brief), ..Default::default() }
+            Part {
+                kind: "forward".into(),
+                text: format!("[合并转发] {}", brief),
+                ..Default::default()
+            }
         }
         11 => {
-            let name = wire::bytes_of(&f, 80900).and_then(wire::as_text).unwrap_or_default();
-            Part { kind: "sticker".into(), text: format!("[表情包]{}", name), ..Default::default() }
+            let name = wire::bytes_of(&f, 80900)
+                .and_then(wire::as_text)
+                .unwrap_or_default();
+            Part {
+                kind: "sticker".into(),
+                text: format!("[表情包]{}", name),
+                ..Default::default()
+            }
         }
-        14 => Part { kind: "card".into(), text: "[卡片消息]".into(), ..Default::default() },
+        14 => Part {
+            kind: "card".into(),
+            text: "[卡片消息]".into(),
+            ..Default::default()
+        },
         16 => {
-            let xml = wire::bytes_of(&f, 48602).and_then(wire::as_text).unwrap_or_default();
+            let xml = wire::bytes_of(&f, 48602)
+                .and_then(wire::as_text)
+                .unwrap_or_default();
             let brief = xml
                 .split("brief=\"")
                 .nth(1)
@@ -222,7 +256,9 @@ pub fn decode_content(blob: &[u8]) -> Part {
                             let itf = wire::parse_fields(item);
                             if let Some(n) = wire::bytes_of(&itf, 48755).and_then(wire::as_text) {
                                 names.push(n);
-                            } else if let Some(n) = wire::bytes_of(&itf, 48756).and_then(wire::as_text) {
+                            } else if let Some(n) =
+                                wire::bytes_of(&itf, 48756).and_then(wire::as_text)
+                            {
                                 names.push(n);
                             }
                         }
@@ -231,14 +267,21 @@ pub fn decode_content(blob: &[u8]) -> Part {
             }
             Part {
                 kind: "gamecard".into(),
-                text: format!("[卡片] {}", names.iter().take(5).cloned().collect::<Vec<_>>().join("/")),
+                text: format!(
+                    "[卡片] {}",
+                    names.iter().take(5).cloned().collect::<Vec<_>>().join("/")
+                ),
                 ..Default::default()
             }
         }
-        _ => Part { kind: "other".into(), text: format!("[未知消息 {}]", ctype), ..Default::default() },
+        _ => Part {
+            kind: "other".into(),
+            text: format!("[未知消息 {}]", ctype),
+            ..Default::default()
+        },
     };
 
-    if matches!(ctype, 2 | 3 | 4 | 5) {
+    if matches!(ctype, 2..=5) {
         p.md5 = media_md5(&f);
         p.name = filename;
         p.local = wire::bytes_of(&f, 45954)
@@ -296,6 +339,8 @@ pub struct Stats {
     pub days: Vec<(String, usize)>,
     pub kinds: Vec<(String, usize)>,
     pub top: Vec<(String, usize)>,
+    /// message parts whose type could not be decoded (kind == "other")
+    pub unknown: usize,
 }
 
 impl Stats {
@@ -319,6 +364,10 @@ impl Stats {
             days: days.into_iter().collect(),
             kinds: kinds.into_iter().collect(),
             top: topv.into_iter().take(15).collect(),
+            unknown: messages
+                .iter()
+                .map(|m| m.parts.iter().filter(|p| p.kind == "other").count())
+                .sum(),
         }
     }
 }
@@ -340,7 +389,7 @@ mod tests {
 
     fn content_bytes(ctype: u64, text: &str) -> Vec<u8> {
         let mut b = Vec::new();
-        b.extend(varint((45002 << 3) | 0));
+        b.extend(varint(45002 << 3));
         b.extend(varint(ctype));
         if !text.is_empty() {
             b.extend(varint((45101 << 3) | 2));
@@ -357,7 +406,7 @@ mod tests {
         assert_eq!(p.text, "你好");
 
         let mut img = Vec::new();
-        img.extend(varint((45002 << 3) | 0));
+        img.extend(varint(45002 << 3));
         img.extend(varint(2));
         img.extend(varint((45402 << 3) | 2));
         img.extend(varint(5));
@@ -399,7 +448,11 @@ mod tests {
         let mk = |ts: i64, sender: &str, text: &str| Msg {
             ts,
             card: sender.to_string(),
-            parts: vec![Part { kind: "text".into(), text: text.into(), ..Default::default() }],
+            parts: vec![Part {
+                kind: "text".into(),
+                text: text.into(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         let msgs = vec![

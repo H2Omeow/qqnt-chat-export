@@ -20,15 +20,15 @@ fn main() {
         println!("qqnt-desktop {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
     if args.iter().any(|a| a == "--cli") {
         if let Err(e) = run_cli(&args) {
             eprintln!("error: {}", e);
             std::process::exit(1);
         }
-        return;
-    }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        print_help();
         return;
     }
     if let Err(e) = app::run() {
@@ -44,7 +44,8 @@ GUI:\n  qqnt-desktop\n\n\
 CLI:\n  qqnt-desktop --cli [--db-dir DIR] [--key-file FILE]\n\
       [--group ID | --friend CONV | --chat ID] [--start YYYY-MM-DD]\n\
       [--out DIR] [--work DIR] [--list-chats]\n\
-      [--since-last] [--like TEXT] [--no-media]\n\n\
+      [--since-last] [--like TEXT] [--regex] [--no-media]\n\
+      [--end YYYY-MM-DD] [--type text|image|voice|video|file|system|other]\n\n\
 Notes:\n\
   * --db-dir defaults to auto-detected QQNT nt_db directory.\n\
   * The key is read from --key-file, ~/.qqnt-key, or extracted from QQ memory.\n\
@@ -62,12 +63,16 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let mut log = |s: String| println!("[qqnt] {}", s);
 
     if let Some(settings) = arg_value(args, "--probe") {
-        return run_probe(&PathBuf::from(settings), arg_value(args, "--key-file").map(PathBuf::from));
+        return run_probe(
+            &PathBuf::from(settings),
+            arg_value(args, "--key-file").map(PathBuf::from),
+        );
     }
 
     let db_dir = match arg_value(args, "--db-dir") {
         Some(p) => PathBuf::from(p),
-        None => dbmod::detect_nt_db().ok_or("could not auto-detect the QQNT nt_db directory; pass --db-dir")?,
+        None => dbmod::detect_nt_db()
+            .ok_or("could not auto-detect the QQNT nt_db directory; pass --db-dir")?,
     };
     log(format!("database dir: {}", db_dir.display()));
     let work = match arg_value(args, "--work") {
@@ -104,7 +109,10 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let (nt_plain, gi_plain, profile_plain) = dbmod::decrypt_all(&snap, &work, &key, &mut log)?;
     let chats = dbmod::load_chats(&nt_plain, &gi_plain, &profile_plain)?;
 
-    if args.iter().any(|a| a == "--list-chats" || a == "--list-groups") {
+    if args
+        .iter()
+        .any(|a| a == "--list-chats" || a == "--list-groups")
+    {
         println!("{} chats:", chats.len());
         for c in &chats {
             println!("{:>12}  {}", c.id, c.label());
@@ -130,7 +138,10 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("no group with id {} (see --list-chats)", id))?;
         (c, "group")
     } else if let Some(id) = want("--chat") {
-        let c = chats.iter().find(|c| c.id == id).cloned()
+        let c = chats
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
             .ok_or_else(|| format!("no chat with id {} (see --list-chats)", id))?;
         (c, "chat")
     } else {
@@ -140,8 +151,11 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let like = arg_value(args, "--like").map(|v| v.to_lowercase());
     let no_media = args.iter().any(|a| a == "--no-media");
 
-    let start_str = arg_value(args, "--start")
-        .unwrap_or_else(|| (chrono::Local::now().date_naive() - chrono::Duration::days(7)).format("%Y-%m-%d").to_string());
+    let start_str = arg_value(args, "--start").unwrap_or_else(|| {
+        (chrono::Local::now().date_naive() - chrono::Duration::days(7))
+            .format("%Y-%m-%d")
+            .to_string()
+    });
     let mut start_ts = {
         use chrono::TimeZone;
         let d = chrono::NaiveDate::parse_from_str(&start_str, "%Y-%m-%d")
@@ -170,11 +184,49 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         dbmod::ChatKind::Group => "group",
         dbmod::ChatKind::Friend => "friend",
     };
-    log(format!("exporting {} {} ({}) from {}", prefix, id, name, start_str));
+    log(format!(
+        "exporting {} {} ({}) from {}",
+        prefix, id, name, start_str
+    ));
     let mut msgs = dbmod::load_messages(&nt_plain, &chat, start_ts, &mut log)?;
     if let Some(pat) = like.as_deref() {
-        msgs.retain(|m| m.display_text().to_lowercase().contains(pat));
-        log(format!("filter --like {:?}: {} messages left", pat, msgs.len()));
+        if args.iter().any(|a| a == "--regex") {
+            let re = regex::Regex::new(pat).map_err(|e| format!("invalid --like regex: {e}"))?;
+            msgs.retain(|m| re.is_match(&m.display_text()) || re.is_match(&m.sender_label()));
+        } else {
+            msgs.retain(|m| m.display_text().to_lowercase().contains(pat));
+        }
+        log(format!(
+            "filter --like {:?}: {} messages left",
+            pat,
+            msgs.len()
+        ));
+    }
+    if let Some(end) = arg_value(args, "--end") {
+        use chrono::TimeZone;
+        let d = chrono::NaiveDate::parse_from_str(&end, "%Y-%m-%d")
+            .map_err(|_| "--end must be YYYY-MM-DD".to_string())?;
+        let end_ts = chrono::Local
+            .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
+            .single()
+            .ok_or("bad local time")?
+            .timestamp()
+            + 86400;
+        msgs.retain(|m| m.ts < end_ts);
+        log(format!(
+            "filter --end {}: {} messages left",
+            end,
+            msgs.len()
+        ));
+    }
+    if let Some(kind) = arg_value(args, "--type") {
+        let kind = kind.to_lowercase();
+        msgs.retain(|m| m.parts.iter().any(|p| kind_matches(&kind, &p.kind)));
+        log(format!(
+            "filter --type {}: {} messages left",
+            kind,
+            msgs.len()
+        ));
     }
     let stats = Stats::from(&msgs);
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
@@ -184,7 +236,10 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             if nt_data.is_dir() {
                 let index = media::MediaIndex::scan(&nt_data);
                 let (copied, missing) = media::attach(&mut msgs, &index, &out_dir);
-                log(format!("media: {} copied, {} not found locally", copied, missing));
+                log(format!(
+                    "media: {} copied, {} not found locally",
+                    copied, missing
+                ));
             }
         }
     }
@@ -197,6 +252,9 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     if let Some(last) = msgs.iter().map(|m| m.ts).max() {
         state::mark(kind_tag, id, last);
     }
+    if stats.unknown > 0 {
+        println!("parsed with {} undecodable part(s)", stats.unknown);
+    }
     println!(
         "done: {} messages, {} senders, {} days -> {}",
         stats.total,
@@ -208,8 +266,22 @@ fn run_cli(args: &[String]) -> Result<(), String> {
 }
 
 /// Fast crypto self-check: strip the header of settings.db, decrypt, open with SQLite.
+fn kind_matches(group: &str, kind: &str) -> bool {
+    match group {
+        "text" => matches!(kind, "text" | "reply" | "forward" | "forward_old"),
+        "image" => matches!(kind, "image" | "sticker" | "face"),
+        "voice" => kind == "voice",
+        "video" => kind == "video",
+        "file" => kind == "file",
+        "system" => kind == "system",
+        "other" => matches!(kind, "other" | "card" | "gamecard" | "redpacket"),
+        _ => true,
+    }
+}
+
 fn run_probe(settings: &std::path::Path, key_file: Option<PathBuf>) -> Result<(), String> {
-    let data = std::fs::read(settings).map_err(|e| format!("read {}: {}", settings.display(), e))?;
+    let data =
+        std::fs::read(settings).map_err(|e| format!("read {}: {}", settings.display(), e))?;
     if data.len() <= 1024 {
         return Err("file too small".into());
     }
@@ -234,7 +306,10 @@ fn run_probe(settings: &std::path::Path, key_file: Option<PathBuf>) -> Result<()
     let count: i64 = conn
         .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    println!("probe ok: decrypted {} pages ({} bad), sqlite_master objects={}", pages, bad, count);
+    println!(
+        "probe ok: decrypted {} pages ({} bad), sqlite_master objects={}",
+        pages, bad, count
+    );
     Ok(())
 }
 

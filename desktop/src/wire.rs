@@ -74,7 +74,7 @@ pub fn parse_fields(buf: &[u8]) -> Vec<(u64, u8, WireVal)> {
     out
 }
 
-pub fn bytes_of<'a>(f: &'a [(u64, u8, WireVal)], no: u64) -> Option<&'a [u8]> {
+pub fn bytes_of(f: &[(u64, u8, WireVal)], no: u64) -> Option<&[u8]> {
     f.iter().find_map(|(n, w, v)| {
         if *n == no && *w == 2 {
             if let WireVal::Bytes(b) = v {
@@ -99,7 +99,9 @@ pub fn varint_of(f: &[(u64, u8, WireVal)], no: u64) -> Option<u64> {
 /// Decode a bytes field as text: valid UTF-8 without control chars.
 pub fn as_text(value: &[u8]) -> Option<String> {
     let s = std::str::from_utf8(value).ok()?;
-    if s.chars().any(|c| (c as u32) < 0x20 && c != '\n' && c != '\t') {
+    if s.chars()
+        .any(|c| (c as u32) < 0x20 && c != '\n' && c != '\t')
+    {
         return None;
     }
     Some(s.to_string())
@@ -139,7 +141,7 @@ mod tests {
     fn parse_text_message() {
         // content_type=1, text="hi"
         let mut buf = Vec::new();
-        buf.extend(varint((45002 << 3) | 0));
+        buf.extend(varint(45002 << 3));
         buf.extend(varint(1));
         buf.extend(varint((45101 << 3) | 2));
         buf.extend(varint(2));
@@ -152,7 +154,7 @@ mod tests {
     #[test]
     fn nested_message_body() {
         let mut content = Vec::new();
-        content.extend(varint((45002 << 3) | 0));
+        content.extend(varint(45002 << 3));
         content.extend(varint(1));
         content.extend(varint((45101 << 3) | 2));
         content.extend(varint(5));

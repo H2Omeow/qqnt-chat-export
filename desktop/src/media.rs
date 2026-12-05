@@ -61,7 +61,9 @@ fn walk(dir: &Path, depth: usize, out: &mut HashMap<String, (u8, PathBuf)>) {
     if depth > 4 {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
@@ -105,7 +107,11 @@ fn copy_once(media_dir: &Path, src: &Path, md5: &str) -> Result<String, String> 
 
 /// Resolve and copy the media files of every message into `<out>/media/`,
 /// setting `Part::rel`. Returns `(copied, missing)`.
-pub fn attach(messages: &mut [crate::model::Msg], index: &MediaIndex, out_dir: &Path) -> (usize, usize) {
+pub fn attach(
+    messages: &mut [crate::model::Msg],
+    index: &MediaIndex,
+    out_dir: &Path,
+) -> (usize, usize) {
     let media_dir = out_dir.join("media");
     let mut copied = 0;
     let mut missing = 0;

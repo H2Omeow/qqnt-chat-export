@@ -33,12 +33,20 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: System dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev pkg-config
+
+      - name: cargo fmt
+        run: cargo fmt --manifest-path desktop/Cargo.toml --check
+
+      - name: cargo clippy
+        run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
 
       - name: cargo test
         run: cargo test --manifest-path desktop/Cargo.toml
@@ -52,6 +60,74 @@ jobs:
           name: qqnt-desktop-${{ matrix.name }}
           path: desktop/target/release/${{ matrix.bin }}
           if-no-files-found: error
+
+  package-linux:
+    name: package-linux-x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev pkg-config
+
+      - name: cargo build (release)
+        run: cargo build --release --manifest-path desktop/Cargo.toml
+
+      - name: Package .deb
+        run: |
+          VERSION=$(grep -m1 '^version' desktop/Cargo.toml | cut -d'"' -f2)
+          rm -rf pkg && mkdir -p pkg/DEBIAN pkg/usr/bin pkg/usr/share/applications
+          cp desktop/target/release/qqnt-desktop pkg/usr/bin/
+          cat > pkg/usr/share/applications/qqnt-desktop.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=QQNT Chat Exporter
+          Comment=Read-only exporter for local QQ NT chat history
+          Exec=qqnt-desktop
+          Terminal=false
+          Categories=Utility;
+          EOF
+          cat > pkg/DEBIAN/control <<EOF
+          Package: qqnt-desktop
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: H2Omeow <noreply@github.com>
+          Depends: libxkbcommon0, libwayland-client0, libx11-6, libgl1, libegl1
+          Description: Read-only exporter for local QQ NT chat history
+           Cross-platform GUI (egui) that reads QQNT's SQLCipher database and
+           exports chats to TXT/JSON/HTML with media files.
+          EOF
+          mkdir -p artifacts_linux
+          dpkg-deb --build pkg "artifacts_linux/qqnt-desktop_${VERSION}_amd64.deb"
+          ls -la artifacts_linux
+
+      - name: Build AppImage (best effort)
+        continue-on-error: true
+        run: |
+          VERSION=$(grep -m1 '^version' desktop/Cargo.toml | cut -d'"' -f2)
+          rm -rf AppDir && mkdir -p AppDir/usr/bin AppDir/usr/share/applications
+          cp desktop/target/release/qqnt-desktop AppDir/usr/bin/
+          cp pkg/usr/share/applications/qqnt-desktop.desktop AppDir/usr/share/applications/
+          cp AppDir/usr/share/applications/qqnt-desktop.desktop AppDir/qqnt-desktop.desktop
+          printf '#!/bin/sh\nexec "$APPDIR/usr/bin/qqnt-desktop" "$@"\n' > AppDir/AppRun
+          chmod +x AppDir/AppRun
+          curl -fsSL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool
+          mkdir -p artifacts_linux
+          ARCH=x86_64 VERSION="$VERSION" APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir "artifacts_linux/qqnt-desktop-${VERSION}-x86_64.AppImage"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: qqnt-desktop-linux-x86_64-packages
+          path: artifacts_linux/*
+          if-no-files-found: warn
 
   release:
     name: release
@@ -68,14 +144,18 @@ jobs:
       - name: Package assets
         run: |
           cd artifacts
+          find . -mindepth 2 -type f \( -name '*.deb' -o -name '*.AppImage' \) -exec cp {} . \;
           for d in */; do
             name="${d%/}"
             if compgen -G "$d*.exe" > /dev/null; then
               (cd "$d" && zip -q -r "../${name}.zip" .)
-            else
+            elif compgen -G "$dqqnt-desktop" > /dev/null; then
               (cd "$d" && tar czf "../${name}.tar.gz" .)
             fi
           done
+          sha256sum *.zip *.tar.gz 2>/dev/null > SHA256SUMS || true
+          [ -f "qqnt-desktop_*.deb" ] && sha256sum *.deb >> SHA256SUMS || true
+          [ -f "*.AppImage" ] && sha256sum *.AppImage >> SHA256SUMS 2>/dev/null || true
           ls -la
 
       - uses: softprops/action-gh-release@v2
@@ -83,4 +163,7 @@ jobs:
           files: |
             artifacts/*.zip
             artifacts/*.tar.gz
+            artifacts/*.deb
+            artifacts/*.AppImage
+            artifacts/SHA256SUMS
           generate_release_notes: true

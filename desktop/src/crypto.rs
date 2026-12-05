@@ -111,7 +111,10 @@ pub fn decrypt_db(
     let salt = read_salt(src)?;
     let keys = derive_keys(pass, &salt);
 
-    let mut input = std::io::BufReader::with_capacity(8 << 20, std::fs::File::open(src).map_err(|e| e.to_string())?);
+    let mut input = std::io::BufReader::with_capacity(
+        8 << 20,
+        std::fs::File::open(src).map_err(|e| e.to_string())?,
+    );
     let out_file = std::fs::File::create(dst).map_err(|e| e.to_string())?;
     let mut out = std::io::BufWriter::with_capacity(8 << 20, out_file);
 

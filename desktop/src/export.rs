@@ -180,6 +180,12 @@ main{max-width:960px;margin:0 auto;padding:18px 20px 80px}
         chrono::Local::now().format("%Y-%m-%d %H:%M")
     )));
     s.push_str("</div><input class=\"search\" id=\"q\" placeholder=\"搜索消息内容或昵称…\"></header><main id=\"list\">");
+    if stats.unknown > 0 {
+        s.push_str(&format!(
+            "\n    <div class=\"sub\" style=\"color:#e07b39\">其中 {} 个消息段无法解析（已保留类型编号）</div>",
+            stats.unknown
+        ));
+    }
 
     let mut day = String::new();
     for m in messages {
@@ -188,10 +194,19 @@ main{max-width:960px;margin:0 auto;padding:18px 20px 80px}
             s.push_str(&format!("<div class=\"day\">{}</div>", day));
         }
         let text = m.display_text();
-        let cls = if m.dir == 1 || m.dir == 2 { "msg me" } else { "msg" };
+        let cls = if m.dir == 1 || m.dir == 2 {
+            "msg me"
+        } else {
+            "msg"
+        };
         let is_sys = m.parts.iter().all(|p| p.kind == "system");
-        s.push_str(&format!("<div class=\"{}\" data-text=\"{}::{}>\"><span class=\"t\">{}</span>",
-            cls, escape(&m.sender_label()), escape(&text), escape(&m.time())));
+        s.push_str(&format!(
+            "<div class=\"{}\" data-text=\"{}::{}>\"><span class=\"t\">{}</span>",
+            cls,
+            escape(&m.sender_label()),
+            escape(&text),
+            escape(&m.time())
+        ));
         s.push_str(&format!(
             "<span class=\"who{}\">{}</span><span class=\"txt\">{}</span></div>",
             if is_sys { " sys" } else { "" },

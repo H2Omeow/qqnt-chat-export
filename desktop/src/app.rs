@@ -33,6 +33,7 @@ pub struct App {
     chats: Vec<Chat>,
     group_idx: Option<usize>,
     start_date: String,
+    end_date: String,
     search: String,
     messages: Vec<Msg>,
     filtered: Vec<usize>,
@@ -52,6 +53,16 @@ pub struct App {
     textures: HashMap<PathBuf, egui::TextureHandle>,
     export_filtered: bool,
     incremental: bool,
+    ft_text: bool,
+    ft_image: bool,
+    ft_media: bool,
+    ft_file: bool,
+    ft_system: bool,
+    ft_other: bool,
+    regex_mode: bool,
+    re: Option<regex::Regex>,
+    lang_en: bool,
+    cleanup_on_exit: bool,
 }
 
 impl App {
@@ -75,6 +86,7 @@ impl App {
             chats: Vec::new(),
             group_idx: None,
             start_date: start,
+            end_date: String::new(),
             search: String::new(),
             messages: Vec::new(),
             filtered: Vec::new(),
@@ -94,6 +106,16 @@ impl App {
             textures: HashMap::new(),
             export_filtered: false,
             incremental: false,
+            ft_text: true,
+            ft_image: true,
+            ft_media: true,
+            ft_file: true,
+            ft_system: true,
+            ft_other: true,
+            regex_mode: false,
+            re: None,
+            lang_en: false,
+            cleanup_on_exit: false,
         }
     }
 
@@ -145,7 +167,11 @@ impl App {
             let result = (|| -> Result<(PathBuf, Vec<Chat>, [u8; 16]), String> {
                 let snap = dbmod::snapshot(&db_dir, &work, &mut log)?;
                 let key = keyfind::resolve_key(
-                    if key_file.exists() { Some(&key_file) } else { None },
+                    if key_file.exists() {
+                        Some(&key_file)
+                    } else {
+                        None
+                    },
                     Some(&snap.settings),
                     &mut log,
                 )?;
@@ -194,7 +220,11 @@ impl App {
         };
         let kind_tag = chat_kind_tag(&chat);
         if self.incremental {
-            if let Some(last) = state::load().chats.get(&state::key(kind_tag, chat.id)).copied() {
+            if let Some(last) = state::load()
+                .chats
+                .get(&state::key(kind_tag, chat.id))
+                .copied()
+            {
                 start_ts = start_ts.max(last + 1);
                 self.push_log(format!("增量：从上次导出位置之后开始（ts {}）", start_ts));
             }
@@ -234,7 +264,10 @@ impl App {
         let kind_tag = chat_kind_tag(&chat).to_string();
         let dir = PathBuf::from(self.export_dir.trim());
         let mut msgs = self.messages.clone();
-        if self.export_filtered && !self.filtered.is_empty() && self.filtered.len() < self.messages.len() {
+        if self.export_filtered
+            && !self.filtered.is_empty()
+            && self.filtered.len() < self.messages.len()
+        {
             msgs = self
                 .filtered
                 .iter()
@@ -284,6 +317,33 @@ impl App {
             }
             let _ = tx.send(Evt::Done);
         });
+    }
+
+    fn cleanup_temps(&mut self) -> u64 {
+        let work = PathBuf::from(self.work_dir.trim());
+        let mut freed = 0u64;
+        for name in [
+            "nt_msg.clear.db",
+            "nt_msg.plain.db",
+            "group_info.clear.db",
+            "group_info.plain.db",
+            "profile_info.clear.db",
+            "profile_info.plain.db",
+            "settings.clear.db",
+            "nt_msg.db-wal",
+            "nt_msg.raw-wal",
+        ] {
+            let p = work.join(name);
+            if let Ok(m) = std::fs::metadata(&p) {
+                freed += m.len();
+            }
+            let _ = std::fs::remove_file(&p);
+        }
+        self.plain = None;
+        self.messages.clear();
+        self.filtered.clear();
+        self.stats = None;
+        freed
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -341,40 +401,94 @@ impl App {
 
     fn apply_filter(&mut self) {
         let q = self.search.trim().to_lowercase();
-        self.filtered = if q.is_empty() {
-            (0..self.messages.len()).collect()
+        if self.regex_mode && !q.is_empty() {
+            self.re = regex::Regex::new(&q).ok();
         } else {
-            self.messages
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| {
-                    m.display_text().to_lowercase().contains(&q)
-                        || m.sender_label().to_lowercase().contains(&q)
-                })
-                .map(|(i, _)| i)
-                .collect()
-        };
+            self.re = None;
+        }
+        let end_ts = parse_day_start(&self.end_date).map(|t| t + 86_400);
+        let (ft, fi, fm, ff, fs, fo) = (
+            self.ft_text,
+            self.ft_image,
+            self.ft_media,
+            self.ft_file,
+            self.ft_system,
+            self.ft_other,
+        );
+        let re = self.re.clone();
+        let hits: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                if let Some(e) = end_ts {
+                    if m.ts >= e {
+                        return false;
+                    }
+                }
+                if !m.parts.iter().any(|p| {
+                    (ft && matches!(
+                        p.kind.as_str(),
+                        "text" | "reply" | "forward" | "forward_old"
+                    )) || (fi && matches!(p.kind.as_str(), "image" | "sticker" | "face"))
+                        || (fm && matches!(p.kind.as_str(), "voice" | "video"))
+                        || (ff && p.kind == "file")
+                        || (fs && p.kind == "system")
+                        || (fo
+                            && matches!(
+                                p.kind.as_str(),
+                                "other" | "card" | "gamecard" | "redpacket"
+                            ))
+                }) {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let text = m.display_text();
+                let who = m.sender_label();
+                match &re {
+                    Some(re) => re.is_match(&text) || re.is_match(&who),
+                    None => text.to_lowercase().contains(&q) || who.to_lowercase().contains(&q),
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.filtered = hits;
         self.filter_dirty = false;
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let en = self.lang_en;
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.heading("QQNT 聊天记录导出器");
+            ui.heading(tr(en, "QQNT 聊天记录导出器", "QQNT Chat Exporter"));
             ui.add_space(12.0);
-            if ui.button("检测 QQ 数据目录").clicked() {
+            if ui
+                .button(tr(en, "检测 QQ 数据目录", "Detect QQ dir"))
+                .clicked()
+            {
                 let cands = dbmod::candidate_dirs();
                 if let Some(first) = cands.first() {
                     self.db_dir = first.display().to_string();
                 }
                 self.push_log(format!("候选目录: {:?}", cands));
             }
-            ui.label("数据目录:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.db_dir)
-                    .desired_width(if ui.available_width() > 640.0 { 420.0 } else { 260.0 }),
-            );
-            if ui.add_sized([96.0, 22.0], egui::Button::new("准备数据")).clicked() {
+            ui.label(tr(en, "数据目录:", "DB dir:"));
+            ui.add(egui::TextEdit::singleline(&mut self.db_dir).desired_width(
+                if ui.available_width() > 640.0 {
+                    420.0
+                } else {
+                    260.0
+                },
+            ));
+            if ui
+                .add_sized(
+                    [96.0, 22.0],
+                    egui::Button::new(tr(en, "准备数据", "Prepare")),
+                )
+                .clicked()
+            {
                 self.start_prepare();
             }
             if self.busy {
@@ -385,8 +499,10 @@ impl App {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("群 / 好友");
-        ui.label(format!("（{} 个）", self.chats.len()));
+        let en = self.lang_en;
+        let mut changed = false;
+        ui.heading(tr(en, "群 / 好友", "Chats"));
+        ui.label(format!("({} {})", self.chats.len(), tr(en, "个", "chats")));
         ui.separator();
         egui::ScrollArea::vertical()
             .max_height(320.0)
@@ -400,101 +516,184 @@ impl App {
                 }
             });
         ui.separator();
-        ui.label("起始日期（含当天）:");
-        ui.add(egui::TextEdit::singleline(&mut self.start_date).desired_width(120.0));
+        ui.label(tr(en, "起始日期（含当天）:", "Start date:"));
+        let r = ui.add(egui::TextEdit::singleline(&mut self.start_date).desired_width(120.0));
+        changed |= r.changed();
         ui.horizontal(|ui| {
-            if ui.button("最近7天").clicked() {
+            ui.label(tr(en, "结束日期（可空）:", "End date (opt):"));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.end_date).desired_width(110.0));
+            changed |= r.changed();
+        });
+        ui.horizontal(|ui| {
+            if ui.button(tr(en, "最近7天", "7d")).clicked() {
                 self.start_date = (chrono::Local::now().date_naive() - chrono::Duration::days(7))
                     .format("%Y-%m-%d")
                     .to_string();
             }
-            if ui.button("最近30天").clicked() {
+            if ui.button(tr(en, "最近30天", "30d")).clicked() {
                 self.start_date = (chrono::Local::now().date_naive() - chrono::Duration::days(30))
                     .format("%Y-%m-%d")
                     .to_string();
             }
         });
+        ui.label(tr(en, "类型过滤:", "Types:"));
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(&mut self.ft_text, tr(en, "文本", "text"))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ft_image, tr(en, "图片/表情", "image"))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ft_media, tr(en, "语音/视频", "av"))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ft_file, tr(en, "文件", "file"))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ft_system, tr(en, "系统", "system"))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.ft_other, tr(en, "其它", "other"))
+                .changed();
+        });
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(&mut self.regex_mode, tr(en, "正则", "regex"))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.lang_en, tr(en, "English UI", "中文界面"))
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.cleanup_on_exit,
+                    tr(en, "退出时清理", "clean on exit"),
+                )
+                .changed();
+        });
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.incremental, "增量（接上次）");
-            ui.checkbox(&mut self.export_filtered, "只导出筛选结果");
+            changed |= ui
+                .checkbox(
+                    &mut self.incremental,
+                    tr(en, "增量（接上次）", "incremental"),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.export_filtered,
+                    tr(en, "只导出筛选结果", "export filtered only"),
+                )
+                .changed();
         });
         ui.add_space(6.0);
-        if ui.add_sized([ui.available_width(), 24.0], egui::Button::new("加载消息")).clicked() {
+        if ui
+            .add_sized(
+                [ui.available_width(), 24.0],
+                egui::Button::new(tr(en, "加载消息", "Load messages")),
+            )
+            .clicked()
+        {
             self.start_load();
         }
         ui.separator();
         if let Some(stats) = &self.stats {
-            ui.label(format!("共 {} 条 · {} 人 · {} 天", stats.total, stats.senders, stats.days.len()));
-            ui.collapsing("每日统计", |ui| {
+            ui.label(format!(
+                "{} {} · {} {} · {} {}",
+                stats.total,
+                tr(en, "条", "msgs"),
+                stats.senders,
+                tr(en, "人", "people"),
+                stats.days.len(),
+                tr(en, "天", "days")
+            ));
+            if stats.unknown > 0 {
+                ui.colored_label(
+                    egui::Color32::from_rgb(224, 123, 57),
+                    format!(
+                        "{}: {}",
+                        tr(en, "未能解析的消息段", "undecodable parts"),
+                        stats.unknown
+                    ),
+                );
+            }
+            ui.collapsing(tr(en, "每日统计", "Per day"), |ui| {
                 for (d, c) in &stats.days {
                     ui.label(format!("{}: {}", d, c));
                 }
             });
-            ui.collapsing("类型统计", |ui| {
+            ui.collapsing(tr(en, "类型统计", "By type"), |ui| {
                 for (k, c) in &stats.kinds {
                     ui.label(format!("{}: {}", k, c));
                 }
             });
-            ui.collapsing("发言排行", |ui| {
+            ui.collapsing(tr(en, "发言排行", "Top senders"), |ui| {
                 for (n, c) in &stats.top {
                     ui.label(format!("{}: {}", n, c));
                 }
             });
         }
         ui.separator();
-        ui.label("导出目录:");
+        ui.label(tr(en, "导出目录:", "Export to:"));
         ui.add(
             egui::TextEdit::singleline(&mut self.export_dir)
                 .desired_width(f32::max(160.0, ui.available_width() - 8.0)),
         );
         ui.add_space(2.0);
         if ui
-            .add_sized([ui.available_width(), 24.0], egui::Button::new("导出 TXT / JSON / HTML"))
+            .add_sized(
+                [ui.available_width(), 24.0],
+                egui::Button::new(tr(en, "导出 TXT / JSON / HTML", "Export TXT / JSON / HTML")),
+            )
             .clicked()
         {
             self.start_export();
         }
         ui.add_space(4.0);
         if ui
-            .add_sized([ui.available_width(), 24.0], egui::Button::new("清理临时文件（解密副本）"))
+            .add_sized(
+                [ui.available_width(), 24.0],
+                egui::Button::new(tr(en, "清理临时文件（解密副本）", "Clean temp files")),
+            )
             .clicked()
         {
-            let work = PathBuf::from(self.work_dir.trim());
-            let mut freed = 0u64;
-            for name in [
-                "nt_msg.clear.db", "nt_msg.plain.db",
-                "group_info.clear.db", "group_info.plain.db",
-                "profile_info.clear.db", "profile_info.plain.db",
-                "settings.clear.db", "nt_msg.db-wal", "nt_msg.raw-wal",
-            ] {
-                let p = work.join(name);
-                if let Ok(m) = std::fs::metadata(&p) {
-                    freed += m.len();
-                }
-                let _ = std::fs::remove_file(&p);
-            }
-            self.plain = None;
-            self.messages.clear();
-            self.filtered.clear();
-            self.stats = None;
+            let freed = self.cleanup_temps();
             self.status = format!("已清理临时文件，释放 {}", crate::export::human_bytes(freed));
         }
         if let Some(free) = dbmod::free_bytes(&PathBuf::from(self.work_dir.trim())) {
             ui.label(
-                egui::RichText::new(format!("临时目录剩余空间：{}", crate::export::human_bytes(free)))
-                    .small()
-                    .weak(),
+                egui::RichText::new(format!(
+                    "{}: {}",
+                    tr(en, "临时目录剩余空间", "Free temp space"),
+                    crate::export::human_bytes(free)
+                ))
+                .small()
+                .weak(),
             );
         }
         ui.separator();
-        ui.label(format!("密钥: {}", if self.key.is_some() { "已就绪" } else { "未提取" }));
+        ui.label(format!(
+            "密钥: {}",
+            if self.key.is_some() {
+                "已就绪"
+            } else {
+                "未提取"
+            }
+        ));
         ui.label(format!("工作目录: {}", self.work_dir));
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
+        let en = self.lang_en;
         ui.horizontal(|ui| {
-            ui.label("搜索:");
-            ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(320.0).hint_text("内容或昵称"));
+            ui.label(tr(en, "搜索:", "Search:"));
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(320.0)
+                    .hint_text(tr(en, "内容或昵称", "text or sender")),
+            );
+            if r.changed() {
+                self.filter_dirty = true;
+            }
             ui.label(format!("{} / {}", self.filtered.len(), self.messages.len()));
         });
         ui.separator();
@@ -507,7 +706,9 @@ impl App {
             .auto_shrink([false, false])
             .show_rows(ui, row_h, total, |ui, range| {
                 for idx in range {
-                    let Some(&mi) = self.filtered.get(idx) else { continue };
+                    let Some(&mi) = self.filtered.get(idx) else {
+                        continue;
+                    };
                     let m = &self.messages[mi];
                     let selected = self.selected == Some(mi);
                     let r = ui.horizontal(|ui| {
@@ -543,8 +744,9 @@ impl App {
 
 impl App {
     fn inspector(&mut self, ui: &mut egui::Ui) {
+        let en = self.lang_en;
         ui.horizontal(|ui| {
-            ui.heading("消息详情");
+            ui.heading(tr(en, "消息详情", "Message"));
             if ui.small_button("关闭").clicked() {
                 self.selected = None;
             }
@@ -566,13 +768,15 @@ impl App {
                 if let Some(name) = &p.name {
                     ui.label(egui::RichText::new(name).small().weak());
                 }
-            } else if p.kind == "voice" || p.kind == "video" || p.kind == "file" {
-                ui.label(&p.text);
             } else {
                 ui.label(&p.text);
             }
             if let Some(rel) = &p.rel {
-                ui.label(egui::RichText::new(format!("已导出: {}", rel)).small().weak());
+                ui.label(
+                    egui::RichText::new(format!("已导出: {}", rel))
+                        .small()
+                        .weak(),
+                );
             }
         }
     }
@@ -596,9 +800,9 @@ impl App {
                 let rgba = img.to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                let tex = ui
-                    .ctx()
-                    .load_texture(path.display().to_string(), color, Default::default());
+                let tex =
+                    ui.ctx()
+                        .load_texture(path.display().to_string(), color, Default::default());
                 ui.image(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()));
                 self.textures.insert(path, tex);
             }
@@ -611,6 +815,13 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.cleanup_on_exit {
+            let freed = self.cleanup_temps();
+            self.push_log(format!(
+                "退出清理：释放 {}",
+                crate::export::human_bytes(freed)
+            ));
+        }
         self.drain_events(ctx);
         if self.auto_prepare && !self.busy && self.chats.is_empty() {
             self.auto_prepare = false;
@@ -650,7 +861,10 @@ pub fn run() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
-            .with_title(format!("QQNT 聊天记录导出器 v{}", env!("CARGO_PKG_VERSION"))),
+            .with_title(format!(
+                "QQNT 聊天记录导出器 v{}",
+                env!("CARGO_PKG_VERSION")
+            )),
         ..Default::default()
     };
     eframe::run_native(
@@ -665,6 +879,14 @@ fn parse_day_start(s: &str) -> Option<i64> {
     let d = chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()?;
     let dt = d.and_hms_opt(0, 0, 0)?;
     Some(chrono::Local.from_local_datetime(&dt).single()?.timestamp())
+}
+
+fn tr(en: bool, zh: &'static str, en_s: &'static str) -> &'static str {
+    if en {
+        en_s
+    } else {
+        zh
+    }
 }
 
 fn chat_kind_tag(c: &Chat) -> &'static str {
@@ -712,7 +934,9 @@ fn install_fonts(ctx: &egui::Context) {
         Some("C:/Windows/Fonts/simsun.ttc".to_string()),
     ];
     for cand in candidates.into_iter().flatten() {
-        let Ok(data) = std::fs::read(&cand) else { continue };
+        let Ok(data) = std::fs::read(&cand) else {
+            continue;
+        };
         let ttf = if data.starts_with(b"ttcf") {
             match ttc_first_face(&data) {
                 Some(t) => t,
@@ -722,7 +946,10 @@ fn install_fonts(ctx: &egui::Context) {
             data
         };
         let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert("cjk".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(ttf)));
+        fonts.font_data.insert(
+            "cjk".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(ttf)),
+        );
         fonts
             .families
             .entry(egui::FontFamily::Proportional)
@@ -801,9 +1028,13 @@ fn ttc_first_face(data: &[u8]) -> Option<Vec<u8>> {
     for (_, body) in &records {
         out.extend_from_slice(body);
         let pad = (4 - body.len() % 4) % 4;
-        out.extend(std::iter::repeat(0u8).take(pad));
+        out.extend(std::iter::repeat_n(0u8, pad));
     }
     Some(out)
+}
+
+fn work_dir_path(s: &str) -> PathBuf {
+    PathBuf::from(s.trim())
 }
 
 #[cfg(test)]
@@ -811,14 +1042,12 @@ mod tests {
     #[test]
     fn ttc_extraction_keeps_sfnt_version() {
         let path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
-        let Ok(data) = std::fs::read(path) else { return };
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
         let ttf = super::ttc_first_face(&data).expect("first face");
         let off = u32::from_be_bytes(data[12..16].try_into().unwrap()) as usize;
         assert_eq!(&ttf[..4], &data[off..off + 4]);
-        assert!(&ttf[4..6] != [0u8, 0u8]);
+        assert!(ttf[4..6] != [0u8, 0u8]);
     }
-}
-
-fn work_dir_path(s: &str) -> PathBuf {
-    PathBuf::from(s.trim())
 }

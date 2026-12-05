@@ -143,6 +143,7 @@ pub fn detect_nt_db() -> Option<PathBuf> {
 
 /// Pause QQ processes (Linux) while copying; resumes on drop.
 struct QqPause {
+    #[cfg_attr(windows, allow(dead_code))]
     pids: Vec<u32>,
 }
 

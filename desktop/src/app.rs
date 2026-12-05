@@ -65,6 +65,10 @@ pub struct App {
     cleanup_on_exit: bool,
 }
 
+fn env_flag(name: &str, default: bool) -> bool {
+    std::env::var(name).map(|v| v == "1").unwrap_or(default)
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_fonts(&cc.egui_ctx);
@@ -98,8 +102,8 @@ impl App {
             busy: false,
             tx,
             rx,
-            auto_prepare: false,
-            auto_load: true,
+            auto_prepare: env_flag("QQNT_AUTO_PREPARE", false),
+            auto_load: env_flag("QQNT_AUTO_LOAD", true),
             nt_data: None,
             media: None,
             selected: None,
@@ -370,10 +374,6 @@ impl App {
                         "数据就绪：{} 个会话。选择群/好友和起始日期后点「加载消息」",
                         self.chats.len()
                     );
-                    if self.auto_load && self.group_idx.is_some() {
-                        self.auto_load = false;
-                        self.start_load();
-                    }
                 }
                 Evt::Loaded(msgs, stats) => {
                     self.messages = msgs;
@@ -393,6 +393,10 @@ impl App {
                 }
                 Evt::Done => {
                     self.busy = false;
+                    if self.auto_load && self.plain.is_some() && self.group_idx.is_some() {
+                        self.auto_load = false;
+                        self.start_load();
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -505,7 +509,7 @@ impl App {
         ui.label(format!("({} {})", self.chats.len(), tr(en, "个", "chats")));
         ui.separator();
         egui::ScrollArea::vertical()
-            .max_height(320.0)
+            .max_height(190.0)
             .show(ui, |ui| {
                 for (i, c) in self.chats.iter().enumerate() {
                     let selected = self.group_idx == Some(i);

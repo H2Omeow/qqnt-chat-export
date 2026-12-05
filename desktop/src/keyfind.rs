@@ -200,10 +200,11 @@ pub fn scan_processes(log: &mut dyn FnMut(String)) -> HashSet<[u8; 16]> {
         log("CreateToolhelp32Snapshot failed".into());
         return set;
     };
-    let mut entry = windows::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W::default();
-    entry.dwSize =
-        std::mem::size_of::<windows::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W>()
-            as u32;
+    let mut entry = windows::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<windows::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W>(
+        ) as u32,
+        ..Default::default()
+    };
     if unsafe { windows::Win32::System::Diagnostics::ToolHelp::Process32FirstW(snap, &mut entry) }
         .is_ok()
     {
@@ -223,9 +224,6 @@ pub fn scan_processes(log: &mut dyn FnMut(String)) -> HashSet<[u8; 16]> {
                     }
                 }
             }
-            entry.dwSize = std::mem::size_of::<
-                windows::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W,
-            >() as u32;
             if unsafe {
                 windows::Win32::System::Diagnostics::ToolHelp::Process32NextW(snap, &mut entry)
             }

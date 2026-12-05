@@ -1,6 +1,6 @@
 //! egui GUI (eframe). Everything heavy runs on worker threads; UI stays responsive.
 
-use crate::dbmod::{self, GroupInfo};
+use crate::dbmod::{self, Chat};
 use crate::export;
 use crate::keyfind;
 use crate::model::{Msg, Stats};
@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 #[derive(Debug)]
 enum Evt {
     Log(String),
-    Groups(Vec<GroupInfo>),
+    Chats(Vec<Chat>),
     Prepared(PathBuf),
     Loaded(Vec<Msg>, Stats),
     Key([u8; 16]),
@@ -26,7 +26,7 @@ pub struct App {
     key_path: String,
     export_dir: String,
     key: Option<[u8; 16]>,
-    groups: Vec<GroupInfo>,
+    chats: Vec<Chat>,
     group_idx: Option<usize>,
     start_date: String,
     search: String,
@@ -62,7 +62,7 @@ impl App {
             key_path: home.join(".qqnt-key").display().to_string(),
             export_dir: home.join("qqnt-export").display().to_string(),
             key: None,
-            groups: Vec::new(),
+            chats: Vec::new(),
             group_idx: None,
             start_date: start,
             search: String::new(),
@@ -115,7 +115,7 @@ impl App {
             let mut log = |s: String| {
                 let _ = tx.send(Evt::Log(s));
             };
-            let result = (|| -> Result<(PathBuf, Vec<GroupInfo>, [u8; 16]), String> {
+            let result = (|| -> Result<(PathBuf, Vec<Chat>, [u8; 16]), String> {
                 let snap = dbmod::snapshot(&db_dir, &work, &mut log)?;
                 let key = keyfind::resolve_key(
                     if key_file.exists() { Some(&key_file) } else { None },
@@ -123,13 +123,14 @@ impl App {
                     &mut log,
                 )?;
                 let _ = tx.send(Evt::Key(key));
-                let (nt_plain, gi_plain) = dbmod::decrypt_all(&snap, &work, &key, &mut log)?;
-                let groups = dbmod::load_groups(&gi_plain)?;
-                Ok((nt_plain, groups, key))
+                let (nt_plain, gi_plain, profile_plain) =
+                    dbmod::decrypt_all(&snap, &work, &key, &mut log)?;
+                let chats = dbmod::load_chats(&nt_plain, &gi_plain, &profile_plain)?;
+                Ok((nt_plain, chats, key))
             })();
             match result {
-                Ok((plain, groups, key)) => {
-                    let _ = tx.send(Evt::Groups(groups));
+                Ok((plain, chats, key)) => {
+                    let _ = tx.send(Evt::Chats(chats));
                     let _ = tx.send(Evt::Key(key));
                     let _ = tx.send(Evt::Prepared(plain));
                 }
@@ -150,10 +151,10 @@ impl App {
             return;
         };
         let Some(idx) = self.group_idx else {
-            self.status = "请先选择一个群".into();
+            self.status = "请先选择一个群或好友".into();
             return;
         };
-        let group = self.groups[idx].id;
+        let chat = self.chats[idx].clone();
         let Some(start_ts) = parse_day_start(&self.start_date) else {
             self.status = "起始日期格式应为 YYYY-MM-DD".into();
             return;
@@ -165,7 +166,7 @@ impl App {
             let mut log = |s: String| {
                 let _ = tx.send(Evt::Log(s));
             };
-            match dbmod::load_messages(&plain, group, start_ts, &mut log) {
+            match dbmod::load_messages(&plain, &chat, start_ts, &mut log) {
                 Ok(msgs) => {
                     let stats = Stats::from(&msgs);
                     let _ = tx.send(Evt::Loaded(msgs, stats));
@@ -188,8 +189,9 @@ impl App {
         }
         let Some(stats) = self.stats.clone() else { return };
         let Some(idx) = self.group_idx else { return };
-        let group = self.groups[idx].id;
-        let name = self.groups[idx].name.clone();
+        let chat = self.chats[idx].clone();
+        let group = chat.id;
+        let name = chat.name.clone();
         let dir = PathBuf::from(self.export_dir.trim());
         let msgs = self.messages.clone();
         let tx = self.tx.clone();
@@ -225,17 +227,17 @@ impl App {
                     self.push_log(s);
                     ctx.request_repaint();
                 }
-                Evt::Groups(g) => {
-                    self.groups = g;
-                    if self.group_idx.is_none() && !self.groups.is_empty() {
+                Evt::Chats(c) => {
+                    self.chats = c;
+                    if self.group_idx.is_none() && !self.chats.is_empty() {
                         self.group_idx = Some(0);
                     }
                 }
                 Evt::Prepared(p) => {
                     self.plain = Some(p);
                     self.status = format!(
-                        "数据就绪：{} 个群。选择群和起始日期后点「加载消息」",
-                        self.groups.len()
+                        "数据就绪：{} 个会话。选择群/好友和起始日期后点「加载消息」",
+                        self.chats.len()
                     );
                     if self.auto_load && self.group_idx.is_some() {
                         self.auto_load = false;
@@ -276,7 +278,7 @@ impl App {
                 .enumerate()
                 .filter(|(_, m)| {
                     m.display_text().to_lowercase().contains(&q)
-                        || m.sender().to_lowercase().contains(&q)
+                        || m.sender_label().to_lowercase().contains(&q)
                 })
                 .map(|(i, _)| i)
                 .collect()
@@ -312,15 +314,15 @@ impl App {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("群列表");
-        ui.label(format!("（{} 个）", self.groups.len()));
+        ui.heading("群 / 好友");
+        ui.label(format!("（{} 个）", self.chats.len()));
         ui.separator();
         egui::ScrollArea::vertical()
             .max_height(320.0)
             .show(ui, |ui| {
-                for (i, g) in self.groups.iter().enumerate() {
+                for (i, c) in self.chats.iter().enumerate() {
                     let selected = self.group_idx == Some(i);
-                    let label = format!("{}（{}）", g.name, g.id);
+                    let label = c.label();
                     if ui.selectable_label(selected, label).clicked() {
                         self.group_idx = Some(i);
                     }
@@ -377,6 +379,38 @@ impl App {
         {
             self.start_export();
         }
+        ui.add_space(4.0);
+        if ui
+            .add_sized([ui.available_width(), 24.0], egui::Button::new("清理临时文件（解密副本）"))
+            .clicked()
+        {
+            let work = PathBuf::from(self.work_dir.trim());
+            let mut freed = 0u64;
+            for name in [
+                "nt_msg.clear.db", "nt_msg.plain.db",
+                "group_info.clear.db", "group_info.plain.db",
+                "profile_info.clear.db", "profile_info.plain.db",
+                "settings.clear.db", "nt_msg.db-wal", "nt_msg.raw-wal",
+            ] {
+                let p = work.join(name);
+                if let Ok(m) = std::fs::metadata(&p) {
+                    freed += m.len();
+                }
+                let _ = std::fs::remove_file(&p);
+            }
+            self.plain = None;
+            self.messages.clear();
+            self.filtered.clear();
+            self.stats = None;
+            self.status = format!("已清理临时文件，释放 {}", crate::export::human_bytes(freed));
+        }
+        if let Some(free) = free_bytes(&PathBuf::from(self.work_dir.trim())) {
+            ui.label(
+                egui::RichText::new(format!("临时目录剩余空间：{}", crate::export::human_bytes(free)))
+                    .small()
+                    .weak(),
+            );
+        }
         ui.separator();
         ui.label(format!("密钥: {}", if self.key.is_some() { "已就绪" } else { "未提取" }));
         ui.label(format!("工作目录: {}", self.work_dir));
@@ -403,7 +437,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.monospace(m.time());
                         ui.add_space(4.0);
-                        let who = m.sender();
+                        let who = m.sender_label();
                         let color = if m.dir == 1 || m.dir == 2 {
                             egui::Color32::from_rgb(120, 180, 255)
                         } else if m.parts.iter().all(|p| p.kind == "system") {
@@ -423,7 +457,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
-        if self.auto_prepare && !self.busy && self.groups.is_empty() {
+        if self.auto_prepare && !self.busy && self.chats.is_empty() {
             self.auto_prepare = false;
             self.start_prepare();
         }

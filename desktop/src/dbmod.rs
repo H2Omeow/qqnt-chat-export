@@ -9,15 +9,39 @@ use std::path::{Path, PathBuf};
 pub const NT_HEADER: u64 = 1024;
 
 pub struct Snapshot {
-    pub nt_msg: PathBuf,    // stripped, encrypted
+    pub nt_msg: PathBuf, // stripped, encrypted
     pub group_info: PathBuf,
+    pub profile: PathBuf,
     pub settings: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatKind {
+    Group,
+    Friend,
+}
+
 #[derive(Clone, Debug)]
-pub struct GroupInfo {
+pub struct Chat {
+    /// group number for groups, conversation id (40027) for friends
     pub id: i64,
+    pub kind: ChatKind,
     pub name: String,
+    pub count: i64,
+    pub last_ts: i64,
+}
+
+impl Chat {
+    pub fn kind_tag(&self) -> &'static str {
+        match self.kind {
+            ChatKind::Group => "群",
+            ChatKind::Friend => "好友",
+        }
+    }
+
+    pub fn label(&self) -> String {
+        format!("[{}] {}（{} 条）", self.kind_tag(), self.name, self.count)
+    }
 }
 
 // ---------------------------------------------------------------- path detect
@@ -303,12 +327,12 @@ pub fn snapshot(db_dir: &Path, work: &Path, log: &mut dyn FnMut(String)) -> Resu
     let guard = QqPause::new();
     std::thread::sleep(std::time::Duration::from_millis(120));
 
-    let names = ["nt_msg.db", "group_info.db", "settings.db"];
+    let names = ["nt_msg.db", "group_info.db", "profile_info.db", "settings.db"];
     let mut outs: Vec<PathBuf> = Vec::new();
     for name in names {
         let src = db_dir.join(name);
         if !src.exists() {
-            if name != "settings.db" {
+            if name == "nt_msg.db" {
                 return Err(format!("missing {}", src.display()));
             }
             outs.push(PathBuf::new());
@@ -328,7 +352,8 @@ pub fn snapshot(db_dir: &Path, work: &Path, log: &mut dyn FnMut(String)) -> Resu
     Ok(Snapshot {
         nt_msg: outs[0].clone(),
         group_info: outs[1].clone(),
-        settings: outs[2].clone(),
+        profile: outs[2].clone(),
+        settings: outs[3].clone(),
     })
 }
 
@@ -339,12 +364,14 @@ pub fn decrypt_all(
     work: &Path,
     pass: &[u8],
     log: &mut dyn FnMut(String),
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let nt_plain = work.join("nt_msg.plain.db");
     let gi_plain = work.join("group_info.plain.db");
+    let profile_plain = work.join("profile_info.plain.db");
     for (src, dst, label) in [
         (&snap.nt_msg, &nt_plain, "nt_msg"),
         (&snap.group_info, &gi_plain, "group_info"),
+        (&snap.profile, &profile_plain, "profile_info"),
     ] {
         if !src.exists() {
             log(format!("skip {} (missing)", label));
@@ -377,8 +404,13 @@ pub fn decrypt_all(
             crate::export::human_bytes(total * crypto::PAGE as u64),
             t0.elapsed().as_secs_f64()
         ));
+        // The stripped-but-still-encrypted copy is no longer needed: dropping it
+        // keeps the cache at ~half the size (2 GB per large database instead of 4).
+        if dst.exists() {
+            let _ = std::fs::remove_file(src);
+        }
     }
-    Ok((nt_plain, gi_plain))
+    Ok((nt_plain, gi_plain, profile_plain))
 }
 
 // ---------------------------------------------------------------- queries
@@ -391,59 +423,152 @@ fn open_ro(path: &Path) -> Result<rusqlite::Connection, String> {
     .map_err(|e| format!("open {}: {}", path.display(), e))
 }
 
-pub fn load_groups(gi_plain: &Path) -> Result<Vec<GroupInfo>, String> {
-    if !gi_plain.exists() {
-        return Ok(Vec::new());
-    }
-    let conn = open_ro(gi_plain)?;
-    let mut out = Vec::new();
-    // group_detail_info_ver1 is the table used by linuxqq 3.2.x
-    for sql in [
-        "SELECT \"60001\",\"60007\" FROM group_detail_info_ver1",
-        "SELECT \"60001\",\"60007\" FROM group_list",
-    ] {
-        match conn.prepare(sql) {
-            Ok(mut stmt) => {
-                let rows = stmt.query_map([], |r| {
-                    Ok(GroupInfo {
-                        id: r.get::<_, i64>(0)?,
-                        name: r.get::<_, String>(1).unwrap_or_default(),
-                    })
-                });
-                if let Ok(rows) = rows {
-                    for r in rows.flatten() {
-                        if r.id != 0 && !out.iter().any(|g: &GroupInfo| g.id == r.id) {
-                            out.push(r);
-                        }
-                    }
-                }
-                if !out.is_empty() {
-                    break;
+/// List all known chats: groups (from group_info.db) and friends with history
+/// (from profile_info.db + c2c_msg_table).
+pub fn load_chats(
+    nt_plain: &Path,
+    gi_plain: &Path,
+    profile_plain: &Path,
+) -> Result<Vec<Chat>, String> {
+    let mut out: Vec<Chat> = Vec::new();
+
+    // group counts + last message time
+    let mut group_stats: std::collections::HashMap<i64, (i64, i64)> = Default::default();
+    if let Ok(conn) = open_ro(nt_plain) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT \"40030\", count(*), max(\"40050\") FROM group_msg_table GROUP BY \"40030\"",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))
+            }) {
+                for (id, c, ts) in rows.flatten() {
+                    group_stats.insert(id, (c, ts.unwrap_or(0)));
                 }
             }
-            Err(_) => continue,
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if gi_plain.exists() {
+        let conn = open_ro(gi_plain)?;
+        let mut groups: Vec<(i64, String)> = Vec::new();
+        // group_detail_info_ver1 is the table used by linuxqq 3.2.x
+        for sql in [
+            "SELECT \"60001\",\"60007\" FROM group_detail_info_ver1",
+            "SELECT \"60001\",\"60007\" FROM group_list",
+        ] {
+            match conn.prepare(sql) {
+                Ok(mut stmt) => {
+                    let rows = stmt.query_map([], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1).unwrap_or_default()))
+                    });
+                    if let Ok(rows) = rows {
+                        for r in rows.flatten() {
+                            if r.0 != 0 && !groups.iter().any(|g| g.0 == r.0) {
+                                groups.push(r);
+                            }
+                        }
+                    }
+                    if !groups.is_empty() {
+                        break;
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        for (id, name) in groups {
+            let (count, last_ts) = group_stats.get(&id).copied().unwrap_or((0, 0));
+            out.push(Chat { id, kind: ChatKind::Group, name, count, last_ts });
+        }
+    }
+
+    // friend names: uid -> remark / nick / qq
+    let mut names: std::collections::HashMap<String, String> = Default::default();
+    if profile_plain.exists() {
+        if let Ok(conn) = open_ro(profile_plain) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT \"1000\", \"1001\", \"1002\", \"20002\" FROM profile_info_v6",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<i64>>(2)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    ))
+                }) {
+                    for (uid, remark, qq, nick) in rows.flatten() {
+                        let label = if !remark.trim().is_empty() {
+                            remark
+                        } else if !nick.trim().is_empty() {
+                            nick
+                        } else if qq != 0 {
+                            qq.to_string()
+                        } else {
+                            uid.clone()
+                        };
+                        names.insert(uid, label);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(conn) = open_ro(nt_plain) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT \"40027\", MAX(NULLIF(\"40021\",'')), count(*), max(\"40050\") \
+             FROM c2c_msg_table GROUP BY \"40027\"",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?.unwrap_or_default(),
+                ))
+            }) {
+                for (conv, uid, count, last_ts) in rows.flatten() {
+                    let name = names
+                        .get(&uid)
+                        .cloned()
+                        .unwrap_or_else(|| if uid.is_empty() { format!("会话 {}", conv) } else { uid.clone() });
+                    out.push(Chat { id: conv, kind: ChatKind::Friend, name, count, last_ts });
+                }
+            }
+        }
+    }
+
+    // groups alphabetically, then friends by recency
+    out.sort_by(|a, b| match (a.kind, b.kind) {
+        (ChatKind::Group, ChatKind::Group) => a.name.cmp(&b.name),
+        (ChatKind::Friend, ChatKind::Friend) => b.last_ts.cmp(&a.last_ts),
+        (ChatKind::Group, ChatKind::Friend) => std::cmp::Ordering::Less,
+        (ChatKind::Friend, ChatKind::Group) => std::cmp::Ordering::Greater,
+    });
     Ok(out)
 }
 
 pub fn load_messages(
     nt_plain: &Path,
-    group_id: i64,
+    chat: &Chat,
     start_ts: i64,
     log: &mut dyn FnMut(String),
 ) -> Result<Vec<Msg>, String> {
     let conn = open_ro(nt_plain)?;
+    let (table, filter) = match chat.kind {
+        ChatKind::Group => ("group_msg_table", "\"40030\""),
+        ChatKind::Friend => ("c2c_msg_table", "\"40027\""),
+    };
+    let sql = format!(
+        "SELECT \"40050\",\"40013\",\"40020\",\"40033\",\"40090\",\"40093\",\
+         \"40011\",\"40003\",\"40850\",\"40800\" FROM {} \
+         WHERE {}=?1 AND \"40050\">=?2 ORDER BY \"40050\",\"40003\"",
+        table, filter
+    );
     let mut stmt = conn
-        .prepare(
-            "SELECT \"40050\",\"40013\",\"40020\",\"40033\",\"40090\",\"40093\",\
-             \"40011\",\"40003\",\"40850\",\"40800\" FROM group_msg_table \
-             WHERE \"40030\"=?1 AND \"40050\">=?2 ORDER BY \"40050\",\"40003\"",
-        )
+        .prepare(&sql)
         .map_err(|e| format!("prepare: {}", e))?;
     let mut rows = stmt
-        .query(rusqlite::params![group_id, start_ts])
+        .query(rusqlite::params![chat.id, start_ts])
         .map_err(|e| format!("query: {}", e))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {

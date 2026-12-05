@@ -43,7 +43,7 @@ pub fn write_txt(messages: &[Msg], path: &Path) -> Result<(), String> {
             day = m.day();
             writeln!(w, "\n=== {} ===", day).map_err(|e| e.to_string())?;
         }
-        writeln!(w, "[{}] {}: {}", m.time(), m.sender(), m.display_text()).map_err(|e| e.to_string())?;
+        writeln!(w, "[{}] {}: {}", m.time(), m.sender_label(), m.display_text()).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())?;
     Ok(())
@@ -62,7 +62,7 @@ pub fn write_json(messages: &[Msg], path: &Path) -> Result<(), String> {
                 "qq": m.qq,
                 "card": m.card,
                 "nick": m.nick,
-                "sender": m.sender(),
+                "sender": m.sender_label(),
                 "seq": m.seq,
                 "reply_seq": m.reply_seq,
                 "text": m.display_text(),
@@ -135,11 +135,11 @@ main{max-width:960px;margin:0 auto;padding:18px 20px 80px}
         let cls = if m.dir == 1 || m.dir == 2 { "msg me" } else { "msg" };
         let is_sys = m.parts.iter().all(|p| p.kind == "system");
         s.push_str(&format!("<div class=\"{}\" data-text=\"{}::{}>\"><span class=\"t\">{}</span>",
-            cls, escape(m.sender()), escape(&text), escape(&m.time())));
+            cls, escape(&m.sender_label()), escape(&text), escape(&m.time())));
         s.push_str(&format!(
             "<span class=\"who{}\">{}</span><span class=\"txt\">{}</span></div>",
             if is_sys { " sys" } else { "" },
-            escape(m.sender()),
+            escape(&m.sender_label()),
             escape(&text)
         ));
     }

@@ -26,6 +26,14 @@ pub struct Msg {
 }
 
 impl Msg {
+    pub fn sender_label(&self) -> String {
+        if self.dir == 1 {
+            "我".to_string()
+        } else {
+            self.sender().to_string()
+        }
+    }
+
     pub fn sender(&self) -> &str {
         if !self.card.trim().is_empty() {
             &self.card
@@ -248,7 +256,7 @@ impl Stats {
             for p in &m.parts {
                 *kinds.entry(p.kind.clone()).or_default() += 1;
             }
-            *top.entry(m.sender().to_string()).or_default() += 1;
+            *top.entry(m.sender_label()).or_default() += 1;
         }
         let mut topv: Vec<(String, usize)> = top.into_iter().collect();
         topv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));

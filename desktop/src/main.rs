@@ -35,8 +35,9 @@ fn print_help() {
     println!(
         "qqnt-desktop {}\n\n\
 GUI:\n  qqnt-desktop\n\n\
-CLI:\n  qqnt-desktop --cli [--db-dir DIR] [--key-file FILE] [--group ID]\n\
-      [--start YYYY-MM-DD] [--out DIR] [--work DIR] [--list-groups]\n\n\
+CLI:\n  qqnt-desktop --cli [--db-dir DIR] [--key-file FILE]\n\
+      [--group ID | --friend CONV | --chat ID] [--start YYYY-MM-DD]\n\
+      [--out DIR] [--work DIR] [--list-chats]\n\n\
 Notes:\n\
   * --db-dir defaults to auto-detected QQNT nt_db directory.\n\
   * The key is read from --key-file, ~/.qqnt-key, or extracted from QQ memory.\n\
@@ -75,21 +76,41 @@ fn run_cli(args: &[String]) -> Result<(), String> {
 
     let snap = dbmod::snapshot(&db_dir, &work, &mut log)?;
     let key = keyfind::resolve_key(key_file.as_deref(), Some(&snap.settings), &mut log)?;
-    let (nt_plain, gi_plain) = dbmod::decrypt_all(&snap, &work, &key, &mut log)?;
-    let groups = dbmod::load_groups(&gi_plain)?;
+    let (nt_plain, gi_plain, profile_plain) = dbmod::decrypt_all(&snap, &work, &key, &mut log)?;
+    let chats = dbmod::load_chats(&nt_plain, &gi_plain, &profile_plain)?;
 
-    if args.iter().any(|a| a == "--list-groups") {
-        println!("{} groups:", groups.len());
-        for g in &groups {
-            println!("{:>12}  {}", g.id, g.name);
+    if args.iter().any(|a| a == "--list-chats" || a == "--list-groups") {
+        println!("{} chats:", chats.len());
+        for c in &chats {
+            println!("{:>12}  {}", c.id, c.label());
         }
         return Ok(());
     }
 
-    let group: i64 = arg_value(args, "--group")
-        .ok_or("--group is required (or use --list-groups)")?
-        .parse()
-        .map_err(|_| "--group must be a number".to_string())?;
+    let want = |flag: &str| -> Option<i64> {
+        arg_value(args, flag).and_then(|v| v.parse::<i64>().ok().map(Some).unwrap_or(None))
+    };
+    let (chat, _kind) = if let Some(id) = want("--friend") {
+        let c = chats
+            .iter()
+            .find(|c| c.kind == dbmod::ChatKind::Friend && c.id == id)
+            .cloned()
+            .ok_or_else(|| format!("no friend conversation with id {} (see --list-chats)", id))?;
+        (c, "friend")
+    } else if let Some(id) = want("--group") {
+        let c = chats
+            .iter()
+            .find(|c| c.kind == dbmod::ChatKind::Group && c.id == id)
+            .cloned()
+            .ok_or_else(|| format!("no group with id {} (see --list-chats)", id))?;
+        (c, "group")
+    } else if let Some(id) = want("--chat") {
+        let c = chats.iter().find(|c| c.id == id).cloned()
+            .ok_or_else(|| format!("no chat with id {} (see --list-chats)", id))?;
+        (c, "chat")
+    } else {
+        return Err("one of --group/--friend/--chat is required (or use --list-chats)".into());
+    };
     let start_str = arg_value(args, "--start")
         .unwrap_or_else(|| (chrono::Local::now().date_naive() - chrono::Duration::days(7)).format("%Y-%m-%d").to_string());
     let start_ts = {
@@ -103,19 +124,20 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             .timestamp()
     };
 
-    let name = groups
-        .iter()
-        .find(|g| g.id == group)
-        .map(|g| g.name.clone())
-        .unwrap_or_else(|| group.to_string());
-    log(format!("exporting group {} ({}) from {}", group, name, start_str));
-    let msgs = dbmod::load_messages(&nt_plain, group, start_ts, &mut log)?;
+    let name = chat.name.clone();
+    let id = chat.id;
+    let prefix = match chat.kind {
+        dbmod::ChatKind::Group => "group",
+        dbmod::ChatKind::Friend => "friend",
+    };
+    log(format!("exporting {} {} ({}) from {}", prefix, id, name, start_str));
+    let msgs = dbmod::load_messages(&nt_plain, &chat, start_ts, &mut log)?;
     let stats = Stats::from(&msgs);
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let base = out_dir.join(format!("{}_{}", group, sanitize(&name)));
+    let base = out_dir.join(format!("{}-{}_{}", prefix, id, sanitize(&name)));
     export::write_txt(&msgs, &base.with_extension("txt"))?;
     export::write_json(&msgs, &base.with_extension("json"))?;
-    export::write_html(&msgs, &base.with_extension("html"), &name, &stats, group)?;
+    export::write_html(&msgs, &base.with_extension("html"), &name, &stats, id)?;
     export::write_stats(&stats, &base.with_extension("stats.json"))?;
     println!(
         "done: {} messages, {} senders, {} days -> {}",

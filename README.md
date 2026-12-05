@@ -72,16 +72,20 @@ pipeline natively — no Python, no system SQLCipher, no external `sqlite3`:
 - pure-Rust SQLCipher page decryption (AES-256-CBC, HMAC-SHA1, PBKDF2-HMAC-SHA512);
 - frozen snapshot (SIGSTOP / SuspendThread) + WAL replay;
 - key recovery by scanning QQ process memory (Linux `/proc`, Windows `ReadProcessMemory`);
-- group list, date range, search box, per-day/per-kind/per-sender stats,
-  one-click **TXT / JSON / HTML** export.
+- group **and friend (C2C)** chat list, date range, search box, per-day/per-kind/
+  per-sender stats, one-click **TXT / JSON / HTML** export;
+- after decryption only the plaintext copies (~2 GB for `nt_msg.db`) are kept in
+  the temp dir — the encrypted snapshot copies are removed, and a
+  “清理临时文件” button drops everything with one click.
 
 ```bash
 cd desktop
 cargo build --release
 
 ./target/release/qqnt-desktop                    # GUI
-./target/release/qqnt-desktop --cli --list-groups
+./target/release/qqnt-desktop --cli --list-chats
 ./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-03
+./target/release/qqnt-desktop --cli --friend 42 --start 2026-12-03   # conv id from --list-chats
 ```
 
 **Windows**: prebuilt `qqnt-desktop.exe` is produced by the `desktop`

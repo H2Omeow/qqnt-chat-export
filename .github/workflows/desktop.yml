@@ -20,6 +20,14 @@ jobs:
           - os: windows-latest
             name: windows-x86_64
             bin: qqnt-desktop.exe
+          # GitHub-hosted ARM64 runners (public repos): Linux arm64 is GA,
+          # Windows arm64 is in public preview.
+          - os: ubuntu-24.04-arm
+            name: linux-aarch64
+            bin: qqnt-desktop
+          - os: windows-11-arm
+            name: windows-aarch64
+            bin: qqnt-desktop.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

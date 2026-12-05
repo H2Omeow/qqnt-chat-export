@@ -170,16 +170,9 @@ mod tests {
         std::fs::write(thumb.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_720.jpg"), b"y").unwrap();
 
         let idx = MediaIndex::scan(&base);
-        assert!(idx
-            .resolve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-            .unwrap()
-            .to_string_lossy()
-            .contains("/Ori/"));
-        assert!(idx
-            .resolve("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-            .unwrap()
-            .to_string_lossy()
-            .contains("_720.jpg"));
+        let norm = |m: &str| idx.resolve(m).unwrap().to_string_lossy().replace('\\', "/");
+        assert!(norm("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").contains("/Ori/"));
+        assert!(norm("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").contains("_720.jpg"));
         assert!(idx.resolve("cccccccccccccccccccccccccccccccc").is_none());
         let _ = std::fs::remove_dir_all(&base);
     }

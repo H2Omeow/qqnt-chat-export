@@ -104,14 +104,28 @@ ATTACH DATABASE '/tmp/plain.db' AS plaintext KEY '';
 SELECT sqlcipher_export('plaintext');
 DETACH DATABASE plaintext;
 SQL
+# NOTE: the pragma order matters — kdf_iter / hmac / kdf_algorithm must come
+# *after* PRAGMA key, otherwise the page-1 HMAC check fails.
+# NOTE: if the source DB has one corrupt index, sqlcipher_export may abort with
+# "database disk image is malformed". In that case skip this step and query the
+# encrypted DB directly (step 5 works unchanged, just point tools/sqlite3 at
+# /tmp/nt_msg.clear.db and keep the key pragmas at the top).
 
 # 5) dump one group to TSV and render
+#    (text columns are separator/newline-sanitized so a nickname can never
+#     break the TSV; the stray "ok" line printed by PRAGMA key is dropped)
 tools/sqlite3 /tmp/plain.db -separator '|' > /tmp/dump.tsv <<'SQL'
-SELECT "40050","40013","40020","40033","40090","40093","40011","40003","40850",hex("40800")
+SELECT "40050","40013",
+  replace(replace(replace("40020",'|',char(166)),char(10),' '),char(13),' '),
+  replace(replace(replace("40033",'|',char(166)),char(10),' '),char(13),' '),
+  replace(replace(replace("40090",'|',char(166)),char(10),' '),char(13),' '),
+  replace(replace(replace("40093",'|',char(166)),char(10),' '),char(13),' '),
+  "40011","40003","40850",hex("40800")
 FROM group_msg_table
 WHERE "40030"=123456789 AND "40050">=1764691200
 ORDER BY "40050";
 SQL
+awk 'NR==1 && $0=="ok"{next} {print}' /tmp/dump.tsv > /tmp/dump2.tsv && mv /tmp/dump2.tsv /tmp/dump.tsv
 
 python3 src/qqnt_export.py --input /tmp/dump.tsv --out-dir out --group 123456789 \
     --group-name "My group" --start 2026-12-03

@@ -91,7 +91,7 @@ impl App {
             group_idx: None,
             start_date: start,
             end_date: String::new(),
-            search: String::new(),
+            search: std::env::var("QQNT_AUTO_SEARCH").unwrap_or_default(),
             messages: Vec::new(),
             filtered: Vec::new(),
             filter_dirty: true,
@@ -359,12 +359,23 @@ impl App {
                 }
                 Evt::Chats(c) => {
                     self.chats = c;
+                    if let Ok(want) = std::env::var("QQNT_AUTO_CHAT") {
+                        if let Ok(id) = want.parse::<i64>() {
+                            if let Some(pos) = self.chats.iter().position(|c| c.id == id) {
+                                self.group_idx = Some(pos);
+                            }
+                        }
+                    }
                     if self.group_idx.is_none() && !self.chats.is_empty() {
                         self.group_idx = Some(0);
                     }
                 }
                 Evt::NtData(p) => {
                     self.media = Some(MediaIndex::scan(&p));
+                    self.push_log(format!(
+                        "媒体索引: {} 个本地文件",
+                        self.media.as_ref().map(|m| m.len()).unwrap_or(0)
+                    ));
                     self.nt_data = Some(p);
                     self.textures.clear();
                 }
@@ -704,34 +715,80 @@ impl App {
         if self.filter_dirty {
             self.apply_filter();
         }
-        let row_h = 26.0;
-        let total = self.filtered.len();
+        struct Row {
+            mi: usize,
+            time: String,
+            who: String,
+            text: String,
+            mine: bool,
+            system: bool,
+            thumbs: Vec<std::path::PathBuf>,
+        }
+        let mut rows: Vec<Row> = Vec::with_capacity(self.filtered.len());
+        for &mi in &self.filtered {
+            let Some(m) = self.messages.get(mi) else {
+                continue;
+            };
+            let mut thumbs = Vec::new();
+            for p in &m.parts {
+                if p.kind != "image" {
+                    continue;
+                }
+                if let Some(local) = &p.local {
+                    let path = std::path::PathBuf::from(local);
+                    if path.is_file() {
+                        thumbs.push(path);
+                        continue;
+                    }
+                }
+                if let Some(md5) = &p.md5 {
+                    if let Some(path) = self.media.as_ref().and_then(|i| i.resolve(md5)) {
+                        thumbs.push(path);
+                    }
+                }
+                if thumbs.len() >= 3 {
+                    break;
+                }
+            }
+            rows.push(Row {
+                mi,
+                time: m.time(),
+                who: m.sender_label(),
+                text: m.display_text(),
+                mine: m.dir == 1 || m.dir == 2,
+                system: m.parts.iter().all(|p| p.kind == "system"),
+                thumbs,
+            });
+        }
+        let mut clicked = self.selected;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, row_h, total, |ui, range| {
-                for idx in range {
-                    let Some(&mi) = self.filtered.get(idx) else {
-                        continue;
-                    };
-                    let m = &self.messages[mi];
-                    let selected = self.selected == Some(mi);
+            .show(ui, |ui| {
+                for row in &rows {
+                    let selected = self.selected == Some(row.mi);
                     let r = ui.horizontal(|ui| {
-                        ui.monospace(m.time());
+                        ui.monospace(&row.time);
                         ui.add_space(4.0);
-                        let who = m.sender_label();
-                        let color = if m.dir == 1 || m.dir == 2 {
+                        let color = if row.mine {
                             egui::Color32::from_rgb(120, 180, 255)
-                        } else if m.parts.iter().all(|p| p.kind == "system") {
+                        } else if row.system {
                             egui::Color32::GRAY
                         } else {
                             egui::Color32::from_rgb(160, 220, 160)
                         };
-                        ui.colored_label(color, egui::RichText::new(who).strong());
+                        ui.colored_label(color, egui::RichText::new(&row.who).strong());
                         ui.label(":");
-                        ui.label(m.display_text());
+                        ui.label(&row.text);
                     });
+                    if !row.thumbs.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for path in &row.thumbs {
+                                self.thumbnail(ui, path);
+                            }
+                        });
+                    }
                     if r.response.interact(egui::Sense::click()).clicked() {
-                        self.selected = Some(mi);
+                        clicked = Some(row.mi);
                     }
                     if selected {
                         ui.painter().rect_stroke(
@@ -741,8 +798,39 @@ impl App {
                             egui::StrokeKind::Inside,
                         );
                     }
+                    ui.add_space(2.0);
                 }
             });
+        self.selected = clicked;
+    }
+
+    /// Draw a small lazily-loaded thumbnail for `path`.
+    fn thumbnail(&mut self, ui: &mut egui::Ui, path: &std::path::Path) {
+        if let Some(tex) = self.textures.get(path) {
+            let s = tex.size_vec2();
+            let scale = (110.0 / s.y).min(1.0);
+            ui.add(egui::Image::new((tex.id(), s * scale)));
+            return;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            return;
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let color =
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        let tex = ui.ctx().load_texture(
+            path.display().to_string(),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        let s = tex.size_vec2();
+        let scale = (110.0 / s.y).min(1.0);
+        ui.add(egui::Image::new((tex.id(), s * scale)));
+        self.textures.insert(path.to_path_buf(), tex);
     }
 }
 

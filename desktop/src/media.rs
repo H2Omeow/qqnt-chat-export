@@ -30,6 +30,10 @@ impl MediaIndex {
         self.files.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
     /// Find the on-disk file for a message md5 (32 lowercase hex chars).
     pub fn resolve(&self, md5: &str) -> Option<PathBuf> {
         let m = md5.to_ascii_lowercase();

@@ -488,7 +488,7 @@ pub fn run() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
-            .with_title("QQNT 聊天记录导出器"),
+            .with_title(format!("QQNT 聊天记录导出器 v{}", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     };
     eframe::run_native(

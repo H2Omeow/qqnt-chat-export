@@ -21,7 +21,7 @@
 
 ## 环境要求
 
-- Linux x86_64 或 Windows 10/11，已安装 QQ NT 并**正在运行、已登录**（密钥只存在内存里）。
+- Linux（x86_64 / aarch64）或 Windows 10/11（x86_64 / arm64），已安装 QQ NT 并**正在运行、已登录**（密钥只存在内存里）。
 - Python 版：Python 3.8+、`gcc`、`make`、OpenSSL 开发头文件（`libssl-dev`）、`git`。
 - Rust 版：`cargo`（Windows 用 MSVC 工具链）。
 - 磁盘：按你的数据库实际大小估算——临时峰值约为数据库总大小的 2 倍（快照 + 明文副本），解密后加密副本会自动删除；GUI 里有「清理临时文件」按钮，准备数据前会按实际大小检查剩余空间。
@@ -70,7 +70,7 @@ cargo build --release
 
 GUI 使用步骤：点「检测 QQ 数据目录」→「准备数据」（快照+解密+读会话列表）→ 左侧选群/好友 → 选起始日期 →「加载消息」→ 搜索/查看 →「导出 TXT / JSON / HTML」。
 
-**Windows**：GitHub Actions 在打 tag / 发 release 时会自动产出 `qqnt-desktop.exe`，也可自行 `cargo build --release` 编译。程序会自动探测 `Documents\Tencent Files\...\nt_db`，也可以在界面里手动选目录。
+**Windows / 多架构**：GitHub Actions 在打 tag / 发 release 时自动产出 4 个包——`linux-x86_64`、`linux-aarch64`（tar.gz）与 `windows-x86_64`、`windows-aarch64`（zip），跑在 GitHub 的 arm64 runner 上原生编译。也可以自行 `cargo build --release`。程序会自动探测 `Documents\Tencent Files\...\nt_db`，也可以在界面里手动选目录。
 
 快速自检（不做完整导出，验证密钥与解密是否正确）：
 

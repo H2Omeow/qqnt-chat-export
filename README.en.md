@@ -33,8 +33,8 @@ and on data that already sits on your own disk.
 
 ## Requirements
 
-- Linux x86_64, Linux QQ (`linuxqq`) installed and **running + logged in**,
-  same user as this tool.
+- Linux (x86_64 / aarch64) or Windows 10/11 (x86_64 / arm64); QQ NT installed
+  and **running + logged in**, same user as this tool.
 - Python 3.8+ (standard library only), `gcc`, `make`, OpenSSL dev headers
   (`libssl-dev` / `openssl-devel`), `git`.
 - Disk usage scales with your actual database size: the peak is roughly 2×
@@ -91,10 +91,11 @@ cargo build --release
 ./target/release/qqnt-desktop --cli --friend 42 --start 2026-12-03   # conv id from --list-chats
 ```
 
-**Windows**: prebuilt `qqnt-desktop.exe` is produced by the `desktop`
-GitHub Actions workflow on every tag/release; or build it yourself with
-`cargo build --release` (MSVC toolchain). The tool auto-detects
-`Documents\Tencent Files\...\nt_db`, or you can pick the folder in the GUI.
+**Windows / multi-arch**: every tag/release produces four packages on GitHub
+Actions — `linux-x86_64` + `linux-aarch64` (tar.gz, native arm64 runner) and
+`windows-x86_64` + `windows-aarch64` (zip); or build it yourself with
+`cargo build --release`. The tool auto-detects `Documents\Tencent Files\...\nt_db`,
+or you can pick the folder in the GUI.
 
 Quick crypto self-check (no full export needed):
 

@@ -160,6 +160,25 @@ def collect_candidates(pid, mode, max_candidates):
 
 _worker = {}
 
+# SQLCipher logs every wrong key ("hmac check failed") through sqlite3_log;
+# a no-op callback keeps the key search output readable.
+_SQLITE_CONFIG_LOG = 18
+_LOGGER = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p)
+
+
+@_LOGGER
+def _discard_log(_user, _code, _message):
+    pass
+
+
+def silence_sqlcipher_log(lib):
+    try:
+        lib.sqlite3_config.argtypes = [ctypes.c_int]
+        lib.sqlite3_config.restype = ctypes.c_int
+        lib.sqlite3_config(_SQLITE_CONFIG_LOG, ctypes.cast(_discard_log, ctypes.c_void_p))
+    except Exception:  # noqa: BLE001 - logging suppression is best effort
+        pass
+
 
 def _init_worker(lib_path, db_path):
     lib = ctypes.CDLL(lib_path)
@@ -169,6 +188,7 @@ def _init_worker(lib_path, db_path):
     lib.sqlite3_exec.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p,
                                  ctypes.c_void_p, ctypes.c_void_p]
     lib.sqlite3_close.argtypes = [ctypes.c_void_p]
+    silence_sqlcipher_log(lib)
     _worker["lib"] = lib
     _worker["db"] = db_path.encode()
 

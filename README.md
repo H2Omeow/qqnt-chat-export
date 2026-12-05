@@ -1,138 +1,127 @@
-# QQNT Chat Export (Linux · read-only)
+# QQNT 聊天记录导出（Linux / Windows · 只读）
 
-Export your own QQ NT (Linux QQ) chat history to **TXT / JSON / HTML** without
-logging in again, without modifying the QQ client, and without implementing any
-QQ protocol. QQ is only *read*: the tool copies its local database files,
-decrypts them with the passphrase recovered from the running client's memory,
-and replays the WAL.
+[English](README.en.md)
 
-This project exists because clients and bot frameworks that talk to QQ servers
-keep disappearing: in November 2026 several of them received legal notices and
-were taken offline. This tool has no protocol implementation and no upstream
-service — it only depends on [SQLCipher](https://github.com/sqlcipher/sqlcipher)
-and on data that already sits on your own disk.
+把自己电脑上 QQ NT 版（Linux QQ / Windows QQ）的聊天记录导出成 **TXT / JSON / HTML**——不需要重新登录、不修改 QQ 客户端、不实现任何 QQ 协议。工具只做一件事：在 QQ 运行时读取它自己写在本机的数据库文件，从进程内存里取出数据库密钥，解密后导出。
 
-> ⚠️ Personal use only. Only export data you own. Do not redistribute other
-> people's messages, and check your local laws and QQ's terms of service.
+> 为什么做这个：2026 年 11 月，一批通过协议接入 QQ 的框架（NapCat、snowLuma 等）收到腾讯律师函后相继删库。本项目不碰协议、不依赖任何会被下线的外部服务，只依赖 [SQLCipher](https://github.com/sqlcipher/sqlcipher) 和你磁盘上本来就属于你的数据。
 
-## Features
+> ⚠️ 仅限个人备份自己的数据。不要传播他人聊天内容，并遵守当地法律与 QQ 用户协议。
 
-- **One command** per group: snapshot → strip header → replay WAL → decrypt →
-  export (`./qqnt-export.sh <group> <start-date>`).
-- **Read-only**: QQ files are copied while the client is briefly paused; nothing
-  in `~/.config/QQ` is modified.
-- **No re-login, no injection, offline**. Works with the account you are already
-  using on this machine.
-- Outputs a self-contained **searchable HTML**, plain **TXT** transcript,
-  machine-readable **JSON**, and **stats**.
-- Handles text, images, files, voice, video, faces, replies, forwards, cards,
-  stickers, game cards, system messages.
-- Key recovery included (`find_key.py`) with a fast parallel verifier.
+## 功能
 
-## Requirements
+- **一条命令导出一个群**：快照 → 去 1024 字节头 → 重放 WAL → 解密 → 导出（`./qqnt-export.sh <群号> <起始日期>`）。
+- **两种形态**：Python 脚本（`src/`，只依赖标准库 + 自编译 SQLCipher）和 **Rust 桌面 GUI / CLI**（`desktop/`，纯 Rust 实现解密，可跨平台）。
+- **只读**：导出前把 QQ 主进程短暂暂停（Linux `SIGSTOP` / Windows `SuspendThread`）拷贝数据库，不会修改 `~/.config/QQ` 里的任何文件。
+- **无需重新登录、无注入、全离线**，用你机器上正在使用的账号即可。
+- **群聊 + 好友私聊**都支持（`group_msg_table` 与 `c2c_msg_table`）。
+- 输出：可搜索的单文件 **HTML**、纯文本 **TXT**、程序可读的 **JSON**、统计 **stats.json**。
+- 覆盖常见消息类型：文本、图片、文件、语音、视频、表情、回复、合并转发、卡片、表情包、系统消息。
+- 内置密钥提取（内存扫描 + 并行校验）；之后可复用 `~/.qqnt-key`。
 
-- Linux x86_64, Linux QQ (`linuxqq`) installed and **running + logged in**,
-  same user as this tool.
-- Python 3.8+ (standard library only), `gcc`, `make`, OpenSSL dev headers
-  (`libssl-dev` / `openssl-devel`), `git`.
-- ~6 GB free disk for the temporary copies of a large `nt_msg.db`
-  (2 GB database → 2 GB raw copy → 2 GB stripped → 2 GB plaintext; the tool
-  deletes intermediates when it can).
+## 环境要求
 
-## Quick start
+- Linux x86_64 或 Windows 10/11，已安装 QQ NT 并**正在运行、已登录**（密钥只存在内存里）。
+- Python 版：Python 3.8+、`gcc`、`make`、OpenSSL 开发头文件（`libssl-dev`）、`git`。
+- Rust 版：`cargo`（Windows 用 MSVC 工具链）。
+- 磁盘：Python 版处理 2 GB 的 `nt_msg.db` 时峰值约需 6 GB 临时空间（脚本会尽量删除中间文件）；Rust 版缓存约 2.1 GB，且可在 GUI 里一键清理。
+
+## 快速开始（Python 版）
 
 ```bash
 git clone https://github.com/H2Omeow/qqnt-chat-export.git
 cd qqnt-chat-export
 
-# 1. build SQLCipher (once) -> tools/sqlite3 + tools/libsqlite3.so
+# 1) 编译 SQLCipher（只需一次）→ tools/sqlite3、tools/libsqlite3.so
 ./build_sqlcipher.sh
 
-# 2. export one group from a given day (QQ must be running)
+# 2) 导出某个群从某天起的记录（QQ 需在运行）
 ./qqnt-export.sh 123456789 2026-12-03
-#   -> qq-export-123456789/messages.{txt,json,html}, stats.json
+#   -> qq-export-123456789/messages.{txt,json,html}、stats.json
 ```
 
-The first run extracts the database key from QQ's memory (a few minutes,
-it scans ~20 GB of heap with 8 workers) and saves it to `~/.qqnt-key`
-(mode `600`). Later runs reuse it. Re-run extraction only if QQ rotates
-its key (normally it does not between restarts).
+首次运行会从 QQ 内存中提取数据库密钥（扫约 20 GB 堆内存，几分钟；8 线程并行），成功后写入 `~/.qqnt-key`（权限 600），之后直接复用。只有 QQ 重置数据或更换账号时才需要重新提取。
 
-If you want a specific account/data directory:
+指定账号目录：
 
 ```bash
 QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 ```
 
-## Desktop GUI (Rust, cross-platform)
+## 桌面 GUI（Rust，跨平台）
 
-`desktop/` is a self-contained Rust + `egui` app that implements the same
-pipeline natively — no Python, no system SQLCipher, no external `sqlite3`:
+`desktop/` 是独立的 Rust + `egui` 程序，同样的流程纯原生实现——不需要 Python、不需要系统 SQLCipher、不调用外部 `sqlite3`：
 
-- pure-Rust SQLCipher page decryption (AES-256-CBC, HMAC-SHA1, PBKDF2-HMAC-SHA512);
-- frozen snapshot (SIGSTOP / SuspendThread) + WAL replay;
-- key recovery by scanning QQ process memory (Linux `/proc`, Windows `ReadProcessMemory`);
-- group **and friend (C2C)** chat list, date range, search box, per-day/per-kind/
-  per-sender stats, one-click **TXT / JSON / HTML** export;
-- after decryption only the plaintext copies (~2 GB for `nt_msg.db`) are kept in
-  the temp dir — the encrypted snapshot copies are removed, and a
-  “清理临时文件” button drops everything with one click.
+- 纯 Rust 的 SQLCipher 页解密（AES-256-CBC + HMAC-SHA1 + PBKDF2-HMAC-SHA512）；
+- 冻结快照（`SIGSTOP` / `SuspendThread`）+ WAL 重放；
+- 内存取密钥（Linux 读 `/proc/<pid>/mem`，Windows 用 `ReadProcessMemory`）；
+- **群 + 好友**会话列表、日期范围、搜索框、每日/类型/发言统计，一键导出 **TXT / JSON / HTML**；
+- 解密后只保留明文副本（`nt_msg.db` 约 2 GB），加密副本立即删除；侧栏有「清理临时文件」按钮。
 
 ```bash
 cd desktop
 cargo build --release
 
-./target/release/qqnt-desktop                    # GUI
-./target/release/qqnt-desktop --cli --list-chats
+./target/release/qqnt-desktop                    # 启动 GUI
+./target/release/qqnt-desktop --cli --list-chats # 列出所有群/好友会话
 ./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-03
-./target/release/qqnt-desktop --cli --friend 42 --start 2026-12-03   # conv id from --list-chats
+./target/release/qqnt-desktop --cli --friend 42 --start 2026-12-03   # 会话 ID 见 --list-chats
 ```
 
-**Windows**: prebuilt `qqnt-desktop.exe` is produced by the `desktop`
-GitHub Actions workflow on every tag/release; or build it yourself with
-`cargo build --release` (MSVC toolchain). The tool auto-detects
-`Documents\Tencent Files\...\nt_db`, or you can pick the folder in the GUI.
+GUI 使用步骤：点「检测 QQ 数据目录」→「准备数据」（快照+解密+读会话列表）→ 左侧选群/好友 → 选起始日期 →「加载消息」→ 搜索/查看 →「导出 TXT / JSON / HTML」。
 
-Quick crypto self-check (no full export needed):
+**Windows**：GitHub Actions 在打 tag / 发 release 时会自动产出 `qqnt-desktop.exe`，也可自行 `cargo build --release` 编译。程序会自动探测 `Documents\Tencent Files\...\nt_db`，也可以在界面里手动选目录。
+
+快速自检（不做完整导出，验证密钥与解密是否正确）：
 
 ```bash
 ./target/release/qqnt-desktop --cli --probe ~/.config/QQ/nt_qq_*/nt_db/settings.db --key-file ~/.qqnt-key
 # probe ok: decrypted 4 pages, sqlite_master objects=3
 ```
 
-## What the outputs look like
+## 导出结果示例
 
 `messages.txt`
 
 ```
 === 2026-12-03 ===
-[12-03 00:24:11] 群友: 谁有空？差一个组队
-[12-03 01:48:02] 我: 晚安
+[00:24:11] 群友: 谁有空？差一个组队
+[01:48:02] 我: 晚安
+[15:40:33] 群友: [图片] 5CB5EC8A9DD7F0E5A039AAD2DE896E78.jpg
 ```
 
-`messages.html` — one standalone file: day anchors, message counts per day, a
-search box (client-side filter), light/dark theme, sender highlighting.
+`messages.html`——单个独立文件：按天分段、每天消息数、搜索框（前端过滤高亮）、明暗主题、发言者高亮。
 
-`messages.json` — `[{ts, dir, uid, qq, card, nick, type, seq, reply, text, kinds}]`.
+`messages.json`——`[{ts, dir, uid, qq, card, nick, seq, reply, parts:[{kind,text}]}]`。
 
-## Manual pipeline (if you want control)
+## 工作原理
+
+1. **取密钥**：Linux QQ 首次启动时生成 16 字符 ASCII 口令，运行期间常驻内存（`sqlite3_key_v2`）。`find_key.py` / `find_key.rs` 扫描 QQ 主进程可读匿名内存，筛出可打印 16 字节串，再用真实 SQLCipher 对一小份 `settings.db` 做第 1 页 HMAC 校验——错一个字节都会失败，所以是精确验证而非猜测。
+2. **一致性快照**：`nt_msg.db` 有 2 GB 且持续写入，短暂 `SIGSTOP` QQ 后同时拷贝 `db` 与 `db-wal`，避免读到撕裂页。
+3. **去头 + WAL 重放**：QQ 在标准 SQLCipher 库前加了 1024 字节私有头（二进制布局见 [`docs/FORMAT.md`](docs/FORMAT.md)），去掉后按大端帧格式重放已提交的 WAL 帧，保证不丢最近消息。
+4. **解密**：SQLCipher 参数为 `cipher_page_size=4096`、`kdf_iter=4000`、`HMAC_SHA1`、`PBKDF2_HMAC_SHA512`、AES-256-CBC；Rust 版直接实现了页布局（密文 4048 字节、IV 偏移 4048、HMAC 偏移 4064），不依赖 C 库。
+5. **导出**：按 `40030`（群号）/`40027`（好友会话）查询，解析 `40800` 字段里的 protobuf 消息体，渲染成 TXT / JSON / HTML。
+
+全程本地运行：不联网、不登录、不经过任何第三方服务。
+
+## 手动流程（想要完全掌控时）
 
 ```bash
-# 1) key (writes ~/.qqnt-key)
+# 1) 取密钥（写入 ~/.qqnt-key）
 python3 src/find_key.py --qq-root ~/.config/QQ
 
-# 2) consistent snapshot (optional but recommended)
+# 2) 一致性快照
 kill -STOP $(pgrep -f '^/opt/QQ/qq$' | head -1)
 cp ~/.config/QQ/nt_qq_*/nt_db/nt_msg.db{,-wal} /tmp/
 kill -CONT $(pgrep -f '^/opt/QQ/qq$' | head -1)
 
-# 3) strip the 1024-byte header and replay WAL
+# 3) 去 1024 头并重放 WAL
 python3 src/strip_wal.py /tmp/nt_msg.db /tmp/nt_msg.clear.db
 
-# 4) decrypt (SQLCipher CLI built by build_sqlcipher.sh)
+# 4) 解密（PRAGMA 顺序很重要：kdf_iter 等必须在 key 之后）
 tools/sqlite3 /tmp/nt_msg.clear.db <<'SQL'
 PRAGMA cipher_page_size=4096;
-PRAGMA key = "YOUR-16-CHAR-KEY";
+PRAGMA key = "你的16字符密钥";
 PRAGMA kdf_iter=4000;
 PRAGMA cipher_hmac_algorithm=HMAC_SHA1;
 PRAGMA cipher_kdf_algorithm=PBKDF2_HMAC_SHA512;
@@ -140,16 +129,8 @@ ATTACH DATABASE '/tmp/plain.db' AS plaintext KEY '';
 SELECT sqlcipher_export('plaintext');
 DETACH DATABASE plaintext;
 SQL
-# NOTE: the pragma order matters — kdf_iter / hmac / kdf_algorithm must come
-# *after* PRAGMA key, otherwise the page-1 HMAC check fails.
-# NOTE: if the source DB has one corrupt index, sqlcipher_export may abort with
-# "database disk image is malformed". In that case skip this step and query the
-# encrypted DB directly (step 5 works unchanged, just point tools/sqlite3 at
-# /tmp/nt_msg.clear.db and keep the key pragmas at the top).
 
-# 5) dump one group to TSV and render
-#    (text columns are separator/newline-sanitized so a nickname can never
-#     break the TSV; the stray "ok" line printed by PRAGMA key is dropped)
+# 5) 导出某个群（TSV → TXT/JSON/HTML）
 tools/sqlite3 /tmp/plain.db -separator '|' > /tmp/dump.tsv <<'SQL'
 SELECT "40050","40013",
   replace(replace(replace("40020",'|',char(166)),char(10),' '),char(13),' '),
@@ -162,70 +143,55 @@ WHERE "40030"=123456789 AND "40050">=1764691200
 ORDER BY "40050";
 SQL
 awk 'NR==1 && $0=="ok"{next} {print}' /tmp/dump.tsv > /tmp/dump2.tsv && mv /tmp/dump2.tsv /tmp/dump.tsv
-
 python3 src/qqnt_export.py --input /tmp/dump.tsv --out-dir out --group 123456789 \
-    --group-name "My group" --start 2026-12-03
+    --group-name "我的群" --start 2026-12-03
 ```
 
-`nt_msg.db` columns, the 1024-byte header and the message protobuf are documented
-in [`docs/FORMAT.md`](docs/FORMAT.md).
+表结构、1024 字节头、`40800` protobuf 字段见 [`docs/FORMAT.md`](docs/FORMAT.md)。
 
-## How it works
+## 常见问题
 
-1. **Key recovery** — Linux QQ creates a 16-character ASCII passphrase once and
-   keeps it in memory while it runs (`sqlite3_key_v2`). `find_key.py` reads the
-   readable anonymous heap of the QQ main process, extracts printable 16-byte
-   strings, and tests each against a 17 KB copy of `settings.db` through a real
-   SQLCipher build — a wrong key simply fails the page-1 HMAC, so verification
-   is exact, not heuristic.
-2. **Snapshot** — the main database is 2 GB and constantly written. Pausing QQ
-   briefly with `SIGSTOP` makes the `db` + `db-wal` pair consistent.
-3. **Header strip + WAL replay** — the 1024-byte preamble is removed and
-   committed WAL frames are re-applied (`src/strip_wal.py`), so no recent
-   message is lost and no torn page is read.
-4. **Decrypt + export** — SQLCipher exports a plaintext copy; one SQL query
-   selects the group rows; the Python renderer decodes the protobuf body and
-   writes TXT/JSON/HTML.
+**QQ 必须开着吗？**
+取密钥时必须开着（密钥只在内存里）。已有 `~/.qqnt-key` 时 QQ 可以关着导出，此时脚本直接拷贝文件、不做暂停。
 
-Everything runs locally. No network access, no login, no third-party service.
+**密钥过期了？**
+删掉 `~/.qqnt-key` 重跑即可。重置客户端数据或换账号会导致密钥变化。
 
-## FAQ
+**能导私聊吗？**
+可以。Rust GUI/CLI 已同时列出群和好友（`c2c_msg_table`）；Python 版目前查询面向群，改 `group_msg_table` 为 `c2c_msg_table`、条件换成 `40027` 即可（欢迎 PR）。
 
-**Does QQ need to be running?**
-For key recovery, yes (the key only exists in memory). For exporting with an
-existing `~/.qqnt-key`, QQ can be closed — the script then copies the files
-without pausing.
+**第一次取密钥为什么慢？**
+要读完整个运行中 Electron 应用的可读匿名内存（约 20 GB）。验证本身约 3–4 ms/个密钥，可用 `--jobs` 匹配 CPU 核数。
 
-**The key file is stale.**
-Delete `~/.qqnt-key` and re-run; `find_key.py` will scan again. The key changes
-if you reset the client data or switch accounts.
+**报 `file is not a database`？**
+密钥或 SQLCipher 参数不匹配。重新取密钥，并核对 `docs/FORMAT.md` 里的常量。
 
-**Can it export private (one-to-one) chats?**
-The same database holds `c2c_msg_table`; the bundled query targets
-`group_msg_table`, but the schema and protobuf are shared, so adding a query for
-`c2c_msg_table` is a few lines (contributions welcome).
+**安全吗？合法吗？**
+它只读取你本机上已经属于你的数据，不修改 QQ、不连接腾讯服务器、不上传任何内容。仍请遵循：个人备份自用、不传播他人消息、遵守当地法律与用户协议。本项目与腾讯无任何关联。
 
-**Why is the first key scan slow?**
-It reads every readable anonymous page of a running Electron app (~20 GB). The
-verifier itself is ~3–4 ms/key; use `--jobs` to match your CPU.
+**磁盘占满了怎么办？**
+Rust 版解密成功后会自动删除加密副本；GUI 侧栏有「清理临时文件」按钮。Python 版会尽量删除中间文件，但峰值仍需约 6 GB。准备数据前程序会检查剩余空间（少于 5 GB 会直接拒绝）。
 
-**I see `file is not a database`.**
-The key or the SQLCipher settings do not match the client. Re-extract the key
-and check the constants in `docs/FORMAT.md`.
+## 目录结构
 
-**Is this legal?**
-It only reads data that already belongs to you, on your machine, without
-touching QQ or its servers. Still: personal backup use, no redistribution, and
-local law/ToS apply. This is not affiliated with Tencent.
+```
+src/                  Python 版（find_key / strip_wal / qqnt_export / render）
+desktop/              Rust 版（GUI + CLI，纯 Rust 解密）
+docs/FORMAT.md        NTQQ 数据库格式说明
+qqnt-export.sh        Python 版一键脚本
+build_sqlcipher.sh    编译 SQLCipher
+tests/                Python 单测；desktop/src/*.rs 内含 Rust 单测
+```
 
-## Credits
+## 合规声明
 
-- Format documentation was cross-checked against
-  [QQBackup/nt_msg_db_util](https://github.com/QQBackup/nt_msg_db_util) and the
-  community notes on the NTQQ SQLCipher layout.
-- Key verification relies on [SQLCipher](https://github.com/sqlcipher/sqlcipher)
-  (BSD-style, OpenSSL crypto provider).
+本项目仅用于导出**本人账号**在本机上的聊天记录，属于个人数据备份工具。请勿用于窃取他人隐私、批量爬取或再分发聊天内容。使用产生的一切后果由使用者自负。
 
-## License
+## 致谢
 
-MIT — see [LICENSE](LICENSE).
+- 格式细节与社区笔记交叉核对自 [QQBackup/nt_msg_db_util](https://github.com/QQBackup/nt_msg_db_util)。
+- 密钥校验依赖 [SQLCipher](https://github.com/sqlcipher/sqlcipher)（BSD 风格许可，OpenSSL 加密后端）。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。

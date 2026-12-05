@@ -77,8 +77,8 @@ pipeline natively — no Python, no system SQLCipher, no external `sqlite3`:
 - key recovery by scanning QQ process memory (Linux `/proc`, Windows `ReadProcessMemory`);
 - group **and friend (C2C)** chat list, date range, search box, per-day/per-kind/
   per-sender stats, one-click **TXT / JSON / HTML** export;
-- after decryption only the plaintext copies (~2 GB for `nt_msg.db`) are kept in
-  the temp dir — the encrypted snapshot copies are removed, and a
+- after decryption only the plaintext copies (roughly the size of your databases)
+  are kept in the temp dir — the encrypted snapshot copies are removed, and a
   “清理临时文件” button drops everything with one click.
 
 ```bash

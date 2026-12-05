@@ -37,9 +37,10 @@ and on data that already sits on your own disk.
   same user as this tool.
 - Python 3.8+ (standard library only), `gcc`, `make`, OpenSSL dev headers
   (`libssl-dev` / `openssl-devel`), `git`.
-- ~6 GB free disk for the temporary copies of a large `nt_msg.db`
-  (2 GB database → 2 GB raw copy → 2 GB stripped → 2 GB plaintext; the tool
-  deletes intermediates when it can).
+- Disk usage scales with your actual database size: the peak is roughly 2×
+  the size of the databases (snapshot copy + plaintext copy); the encrypted
+  copies are deleted right after decryption and the GUI can clear the rest
+  with one click.
 
 ## Quick start
 

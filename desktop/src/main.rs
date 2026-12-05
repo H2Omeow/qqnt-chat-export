@@ -78,6 +78,24 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("qqnt-export"));
 
+    let total = dbmod::data_size(&db_dir);
+    let need = total.saturating_mul(2).max(256 * 1024 * 1024);
+    if let Some(free) = dbmod::free_bytes(&work) {
+        if free < need {
+            return Err(format!(
+                "磁盘剩余 {}，按数据库大小（{}）预计需要约 {} 临时空间；请清理磁盘或换一个 --work 目录",
+                crate::export::human_bytes(free),
+                crate::export::human_bytes(total),
+                crate::export::human_bytes(need)
+            ));
+        }
+        log(format!(
+            "data dir: {} total, need about {} temp space",
+            crate::export::human_bytes(total),
+            crate::export::human_bytes(need)
+        ));
+    }
+
     let snap = dbmod::snapshot(&db_dir, &work, &mut log)?;
     let key = keyfind::resolve_key(key_file.as_deref(), Some(&snap.settings), &mut log)?;
     let (nt_plain, gi_plain, profile_plain) = dbmod::decrypt_all(&snap, &work, &key, &mut log)?;

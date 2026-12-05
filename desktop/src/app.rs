@@ -97,15 +97,26 @@ impl App {
             self.status = format!("数据目录不存在: {}", db_dir.display());
             return;
         }
-        if let Some(free) = free_bytes(&work_dir_path(&self.work_dir)) {
-            if free < 5 * GB {
+        // Disk needs depend on the real database size: snapshot copy plus the
+        // plaintext copy (the encrypted copies are deleted right after decrypt).
+        let total = dbmod::data_size(&db_dir);
+        let need = total.saturating_mul(2).max(256 * 1024 * 1024);
+        if let Some(free) = dbmod::free_bytes(&work_dir_path(&self.work_dir)) {
+            if free < need {
                 self.status = format!(
-                    "磁盘剩余 {}，至少需要 5 GB 临时空间（快照+解密副本），请先清理磁盘",
-                    crate::export::human_bytes(free)
+                    "磁盘剩余 {}，按当前数据库大小（{}）预计需要约 {} 临时空间，请先清理磁盘",
+                    crate::export::human_bytes(free),
+                    crate::export::human_bytes(total),
+                    crate::export::human_bytes(need)
                 );
                 return;
             }
         }
+        self.push_log(format!(
+            "数据目录共 {}，预计临时占用约 {}（解密后会自动删除加密副本）",
+            crate::export::human_bytes(total),
+            crate::export::human_bytes(need)
+        ));
         self.busy = true;
         self.status = "准备中：冻结快照 → 取密钥 → 解密（大库可能需要几分钟）".into();
         let work = PathBuf::from(self.work_dir.trim());
@@ -404,7 +415,7 @@ impl App {
             self.stats = None;
             self.status = format!("已清理临时文件，释放 {}", crate::export::human_bytes(freed));
         }
-        if let Some(free) = free_bytes(&PathBuf::from(self.work_dir.trim())) {
+        if let Some(free) = dbmod::free_bytes(&PathBuf::from(self.work_dir.trim())) {
             ui.label(
                 egui::RichText::new(format!("临时目录剩余空间：{}", crate::export::human_bytes(free)))
                     .small()
@@ -650,29 +661,6 @@ mod tests {
     }
 }
 
-const GB: u64 = 1024 * 1024 * 1024;
-
 fn work_dir_path(s: &str) -> PathBuf {
     PathBuf::from(s.trim())
-}
-
-/// Free bytes on the filesystem holding `path` (Linux; None elsewhere).
-fn free_bytes(path: &std::path::Path) -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let p = if path.exists() { path.to_path_buf() } else { path.parent()?.to_path_buf() };
-        let out = std::process::Command::new("df")
-            .arg("-B1")
-            .arg("--output=avail")
-            .arg(p)
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.lines().nth(1)?.trim().parse::<u64>().ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        None
-    }
 }

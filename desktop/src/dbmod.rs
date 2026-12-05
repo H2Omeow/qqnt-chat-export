@@ -593,6 +593,45 @@ pub fn load_messages(
 }
 
 /// Load the raw 16-byte key from a file: either 16 raw bytes or 32 hex chars.
+/// Total size of the QQ databases we are going to copy (db + WAL files).
+pub fn data_size(db_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for name in [
+        "nt_msg.db", "nt_msg.db-wal",
+        "group_info.db", "profile_info.db", "settings.db",
+    ] {
+        if let Ok(m) = std::fs::metadata(db_dir.join(name)) {
+            total += m.len();
+        }
+    }
+    total
+}
+
+/// Free bytes on the filesystem holding `path` (Linux; None elsewhere).
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let p = if path.exists() {
+            path.to_path_buf()
+        } else {
+            path.parent()?.to_path_buf()
+        };
+        let out = std::process::Command::new("df")
+            .arg("-B1")
+            .arg("--output=avail")
+            .arg(p)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines().nth(1)?.trim().parse::<u64>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 pub fn read_key_file(path: &Path) -> Result<[u8; 16], String> {
     let data = std::fs::read(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
     parse_key_bytes(&data)

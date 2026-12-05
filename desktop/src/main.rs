@@ -6,7 +6,9 @@ mod crypto;
 mod dbmod;
 mod export;
 mod keyfind;
+mod media;
 mod model;
+mod state;
 mod wire;
 
 use crate::model::Stats;
@@ -41,7 +43,8 @@ fn print_help() {
 GUI:\n  qqnt-desktop\n\n\
 CLI:\n  qqnt-desktop --cli [--db-dir DIR] [--key-file FILE]\n\
       [--group ID | --friend CONV | --chat ID] [--start YYYY-MM-DD]\n\
-      [--out DIR] [--work DIR] [--list-chats]\n\n\
+      [--out DIR] [--work DIR] [--list-chats]\n\
+      [--since-last] [--like TEXT] [--no-media]\n\n\
 Notes:\n\
   * --db-dir defaults to auto-detected QQNT nt_db directory.\n\
   * The key is read from --key-file, ~/.qqnt-key, or extracted from QQ memory.\n\
@@ -133,9 +136,13 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     } else {
         return Err("one of --group/--friend/--chat is required (or use --list-chats)".into());
     };
+    let since_last = args.iter().any(|a| a == "--since-last");
+    let like = arg_value(args, "--like").map(|v| v.to_lowercase());
+    let no_media = args.iter().any(|a| a == "--no-media");
+
     let start_str = arg_value(args, "--start")
         .unwrap_or_else(|| (chrono::Local::now().date_naive() - chrono::Duration::days(7)).format("%Y-%m-%d").to_string());
-    let start_ts = {
+    let mut start_ts = {
         use chrono::TimeZone;
         let d = chrono::NaiveDate::parse_from_str(&start_str, "%Y-%m-%d")
             .map_err(|_| "--start must be YYYY-MM-DD".to_string())?;
@@ -145,6 +152,17 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             .ok_or("bad local time")?
             .timestamp()
     };
+    let kind_tag = match chat.kind {
+        dbmod::ChatKind::Group => "group",
+        dbmod::ChatKind::Friend => "friend",
+    };
+    let state_key = state::key(kind_tag, chat.id);
+    if since_last {
+        if let Some(last) = state::load().chats.get(&state_key).copied() {
+            start_ts = start_ts.max(last + 1);
+            log(format!("incremental export from ts {}", start_ts));
+        }
+    }
 
     let name = chat.name.clone();
     let id = chat.id;
@@ -153,14 +171,32 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         dbmod::ChatKind::Friend => "friend",
     };
     log(format!("exporting {} {} ({}) from {}", prefix, id, name, start_str));
-    let msgs = dbmod::load_messages(&nt_plain, &chat, start_ts, &mut log)?;
+    let mut msgs = dbmod::load_messages(&nt_plain, &chat, start_ts, &mut log)?;
+    if let Some(pat) = like.as_deref() {
+        msgs.retain(|m| m.display_text().to_lowercase().contains(pat));
+        log(format!("filter --like {:?}: {} messages left", pat, msgs.len()));
+    }
     let stats = Stats::from(&msgs);
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+    if !no_media && !msgs.is_empty() {
+        if let Some(nt_data) = db_dir.parent().map(|p| p.join("nt_data")) {
+            if nt_data.is_dir() {
+                let index = media::MediaIndex::scan(&nt_data);
+                let (copied, missing) = media::attach(&mut msgs, &index, &out_dir);
+                log(format!("media: {} copied, {} not found locally", copied, missing));
+            }
+        }
+    }
+
     let base = out_dir.join(format!("{}-{}_{}", prefix, id, sanitize(&name)));
     export::write_txt(&msgs, &base.with_extension("txt"))?;
     export::write_json(&msgs, &base.with_extension("json"))?;
     export::write_html(&msgs, &base.with_extension("html"), &name, &stats, id)?;
     export::write_stats(&stats, &base.with_extension("stats.json"))?;
+    if let Some(last) = msgs.iter().map(|m| m.ts).max() {
+        state::mark(kind_tag, id, last);
+    }
     println!(
         "done: {} messages, {} senders, {} days -> {}",
         stats.total,

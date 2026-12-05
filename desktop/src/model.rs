@@ -9,6 +9,18 @@ use serde::Serialize;
 pub struct Part {
     pub kind: String,
     pub text: String,
+    /// md5 of the media payload (16 raw bytes or 32 hex chars in the message).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    /// Original file name carried in the message (e.g. `E4659E7E.jpg`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Local absolute path for self-sent files (`::NTOSFull::/home/...`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<String>,
+    /// Relative path under the export directory once the file has been copied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -80,6 +92,24 @@ fn text_of(f: &[(u64, u8, WireVal)], no: u64) -> Option<String> {
     wire::text_of(f, no)
 }
 
+/// Extract the media md5 (16 raw bytes, or 32 ASCII hex chars) from a content.
+fn media_md5(f: &[(u64, u8, WireVal)]) -> Option<String> {
+    let b = wire::bytes_of(f, 45406)?;
+    if b.len() == 16 {
+        let mut out = String::with_capacity(32);
+        for x in b {
+            out.push_str(&format!("{:02x}", x));
+        }
+        return Some(out);
+    }
+    let s = String::from_utf8_lossy(&b).trim().to_ascii_lowercase();
+    if s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        Some(s)
+    } else {
+        None
+    }
+}
+
 /// Decode one MsgContent protobuf blob into a Part.
 pub fn decode_content(blob: &[u8]) -> Part {
     let f = wire::parse_fields(blob);
@@ -87,36 +117,40 @@ pub fn decode_content(blob: &[u8]) -> Part {
     let text = text_of(&f, 45101);
     let filename = wire::bytes_of(&f, 45402).and_then(wire::as_text);
 
-    match ctype {
-        1 => Part { kind: "text".into(), text: text.unwrap_or_default() },
+    let mut p = match ctype {
+        1 => Part { kind: "text".into(), text: text.unwrap_or_default(), ..Default::default() },
         2 => Part {
             kind: "image".into(),
-            text: match filename {
+            text: match filename.clone() {
                 Some(f) => format!("[图片] {}", f),
                 None => "[图片]".into(),
             },
+            ..Default::default()
         },
         3 => Part {
             kind: "file".into(),
-            text: format!("[文件] {}", filename.unwrap_or_default()),
+            text: format!("[文件] {}", filename.clone().unwrap_or_default()),
+            ..Default::default()
         },
         4 => {
             let dur = wire::varint_of(&f, 45906).unwrap_or(0);
             Part {
                 kind: "voice".into(),
                 text: if dur > 0 { format!("[语音 {}s]", dur) } else { "[语音]".into() },
+                ..Default::default()
             }
         }
         5 => Part {
             kind: "video".into(),
-            text: match filename {
+            text: match filename.clone() {
                 Some(f) => format!("[视频] {}", f),
                 None => "[视频]".into(),
             },
+            ..Default::default()
         },
         6 => {
             let face = wire::bytes_of(&f, 47602).and_then(wire::as_text).unwrap_or_default();
-            Part { kind: "face".into(), text: format!("[表情]{}", face) }
+            Part { kind: "face".into(), text: format!("[表情]{}", face), ..Default::default() }
         }
         7 => {
             let quoted = wire::bytes_of(&f, 47423)
@@ -137,10 +171,15 @@ pub fn decode_content(blob: &[u8]) -> Part {
                 } else {
                     format!("「回复 {}：{}」", nick, short)
                 },
+                ..Default::default()
             }
         }
-        8 => Part { kind: "system".into(), text: text_of(&f, 47713).unwrap_or_default() },
-        9 => Part { kind: "redpacket".into(), text: "[红包/钱包]".into() },
+        8 => Part {
+            kind: "system".into(),
+            text: text_of(&f, 47713).unwrap_or_default(),
+            ..Default::default()
+        },
+        9 => Part { kind: "redpacket".into(), text: "[红包/钱包]".into(), ..Default::default() },
         10 => {
             let brief = wire::bytes_of(&f, 47901)
                 .and_then(wire::as_text)
@@ -153,13 +192,13 @@ pub fn decode_content(blob: &[u8]) -> Part {
                         .to_string()
                 })
                 .unwrap_or_default();
-            Part { kind: "forward".into(), text: format!("[合并转发] {}", brief) }
+            Part { kind: "forward".into(), text: format!("[合并转发] {}", brief), ..Default::default() }
         }
         11 => {
             let name = wire::bytes_of(&f, 80900).and_then(wire::as_text).unwrap_or_default();
-            Part { kind: "sticker".into(), text: format!("[表情包]{}", name) }
+            Part { kind: "sticker".into(), text: format!("[表情包]{}", name), ..Default::default() }
         }
-        14 => Part { kind: "card".into(), text: "[卡片消息]".into() },
+        14 => Part { kind: "card".into(), text: "[卡片消息]".into(), ..Default::default() },
         16 => {
             let xml = wire::bytes_of(&f, 48602).and_then(wire::as_text).unwrap_or_default();
             let brief = xml
@@ -167,7 +206,11 @@ pub fn decode_content(blob: &[u8]) -> Part {
                 .nth(1)
                 .and_then(|rest| rest.split('"').next())
                 .unwrap_or("");
-            Part { kind: "forward_old".into(), text: format!("[聊天记录] {}", brief) }
+            Part {
+                kind: "forward_old".into(),
+                text: format!("[聊天记录] {}", brief),
+                ..Default::default()
+            }
         }
         17 => {
             let mut names: Vec<String> = Vec::new();
@@ -189,10 +232,20 @@ pub fn decode_content(blob: &[u8]) -> Part {
             Part {
                 kind: "gamecard".into(),
                 text: format!("[卡片] {}", names.iter().take(5).cloned().collect::<Vec<_>>().join("/")),
+                ..Default::default()
             }
         }
-        _ => Part { kind: "other".into(), text: format!("[未知消息 {}]", ctype) },
+        _ => Part { kind: "other".into(), text: format!("[未知消息 {}]", ctype), ..Default::default() },
+    };
+
+    if matches!(ctype, 2 | 3 | 4 | 5) {
+        p.md5 = media_md5(&f);
+        p.name = filename;
+        p.local = wire::bytes_of(&f, 45954)
+            .and_then(wire::as_text)
+            .filter(|s| s.starts_with("::NTOSFull::"));
     }
+    p
 }
 
 pub fn decode_body(body: &[u8]) -> Vec<Part> {
@@ -346,7 +399,7 @@ mod tests {
         let mk = |ts: i64, sender: &str, text: &str| Msg {
             ts,
             card: sender.to_string(),
-            parts: vec![Part { kind: "text".into(), text: text.into() }],
+            parts: vec![Part { kind: "text".into(), text: text.into(), ..Default::default() }],
             ..Default::default()
         };
         let msgs = vec![

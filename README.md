@@ -48,7 +48,7 @@ cd qqnt-chat-export
 QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 ```
 
-## 桌面 GUI（Rust，跨平台）
+## 桌面 GUI（Rust，跨平台，v0.4.0 起支持媒体/预览/增量）
 
 `desktop/` 是独立的 Rust + `egui` 程序，同样的流程纯原生实现——不需要 Python、不需要系统 SQLCipher、不调用外部 `sqlite3`：
 
@@ -56,6 +56,10 @@ QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 - 冻结快照（`SIGSTOP` / `SuspendThread`）+ WAL 重放；
 - 内存取密钥（Linux 读 `/proc/<pid>/mem`，Windows 用 `ReadProcessMemory`）；
 - **群 + 好友**会话列表、日期范围、搜索框、每日/类型/发言统计，一键导出 **TXT / JSON / HTML**；
+- **媒体导出**：图片/语音/视频/文件按 `nt_data` 里的 md5 找本地文件，复制到 `media/` 并在 HTML 里内嵌显示（找不到的只留文件名）；
+- **图片预览**：点击消息，右侧面板显示详情与原图预览；
+- **增量导出**：勾选「增量（接上次）」或 CLI `--since-last`，只导出上次之后的新消息；
+- **只导出筛选结果**：搜索框过滤后勾选导出，只输出命中消息；
 - 解密后只保留明文副本（`nt_msg.db` 约 2 GB），加密副本立即删除；侧栏有「清理临时文件」按钮。
 
 ```bash
@@ -66,9 +70,13 @@ cargo build --release
 ./target/release/qqnt-desktop --cli --list-chats # 列出所有群/好友会话
 ./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-03
 ./target/release/qqnt-desktop --cli --friend 42 --start 2026-12-03   # 会话 ID 见 --list-chats
+./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-01 --since-last
+./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-01 --like 卫戍 --no-media
 ```
 
-GUI 使用步骤：点「检测 QQ 数据目录」→「准备数据」（快照+解密+读会话列表）→ 左侧选群/好友 → 选起始日期 →「加载消息」→ 搜索/查看 →「导出 TXT / JSON / HTML」。
+`--since-last` 会在 `~/.config/qqnt-export/state.json` 里记录每个会话最后导出的时间戳；`--like` 只导出包含该文字的消息；`--no-media` 跳过媒体复制。
+
+GUI 使用步骤：点「检测 QQ 数据目录」→「准备数据」（快照+解密+读会话列表）→ 左侧选群/好友 → 选起始日期 →「加载消息」→ 搜索/查看（点消息看右侧预览）→「导出 TXT / JSON / HTML」。
 
 **Windows / 多架构**：GitHub Actions 在打 tag / 发 release 时自动产出 4 个包——`linux-x86_64`、`linux-aarch64`（tar.gz）与 `windows-x86_64`、`windows-aarch64`（zip），跑在 GitHub 的 arm64 runner 上原生编译。也可以自行 `cargo build --release`。程序会自动探测 `Documents\Tencent Files\...\nt_db`，也可以在界面里手动选目录。
 
@@ -92,7 +100,7 @@ GUI 使用步骤：点「检测 QQ 数据目录」→「准备数据」（快照
 
 `messages.html`——单个独立文件：按天分段、每天消息数、搜索框（前端过滤高亮）、明暗主题、发言者高亮。
 
-`messages.json`——`[{ts, dir, uid, qq, card, nick, seq, reply, parts:[{kind,text}]}]`。
+`messages.json`——`[{ts, dir, uid, qq, card, nick, seq, reply, parts:[{kind,text,md5,name,rel}]}]`；有 `rel` 表示该媒体已复制到 `media/<md5>.<ext>`。
 
 ## 工作原理
 

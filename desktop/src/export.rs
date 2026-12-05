@@ -1,6 +1,6 @@
 //! Exporters: TXT (day sections), JSON, self-contained HTML, stats.
 
-use crate::model::{Msg, Stats};
+use crate::model::{Msg, Part, Stats};
 use std::path::Path;
 
 pub fn human_bytes(n: u64) -> String {
@@ -43,7 +43,13 @@ pub fn write_txt(messages: &[Msg], path: &Path) -> Result<(), String> {
             day = m.day();
             writeln!(w, "\n=== {} ===", day).map_err(|e| e.to_string())?;
         }
-        writeln!(w, "[{}] {}: {}", m.time(), m.sender_label(), m.display_text()).map_err(|e| e.to_string())?;
+        let mut line = format!("[{}] {}: {}", m.time(), m.sender_label(), m.display_text());
+        for p in &m.parts {
+            if let Some(rel) = &p.rel {
+                line.push_str(&format!(" [媒体: {}]", rel));
+            }
+        }
+        writeln!(w, "{}", line).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())?;
     Ok(())
@@ -79,6 +85,53 @@ pub fn write_stats(stats: &Stats, path: &Path) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| e.to_string())
 }
 
+/// Render one message part: inline media when a local file was copied.
+fn part_html(p: &Part) -> String {
+    match p.kind.as_str() {
+        "image" => match &p.rel {
+            Some(rel) => format!(
+                "<img class=\"mimg\" src=\"{}\" loading=\"lazy\" alt=\"\">",
+                escape(rel)
+            ),
+            None => escape(&p.text),
+        },
+        "voice" => match &p.rel {
+            Some(rel) => format!(
+                "<audio controls preload=\"none\" src=\"{}\"></audio>",
+                escape(rel)
+            ),
+            None => escape(&p.text),
+        },
+        "video" => match &p.rel {
+            Some(rel) => format!(
+                "<video controls preload=\"metadata\" class=\"mvid\" src=\"{}\"></video>",
+                escape(rel)
+            ),
+            None => escape(&p.text),
+        },
+        "file" => match &p.rel {
+            Some(rel) => format!(
+                "<a class=\"mfile\" href=\"{}\" download>{}</a>",
+                escape(rel),
+                escape(&p.text)
+            ),
+            None => escape(&p.text),
+        },
+        _ => escape(&p.text),
+    }
+}
+
+fn parts_html(m: &Msg) -> String {
+    let mut out = String::new();
+    for (i, p) in m.parts.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&part_html(p));
+    }
+    out
+}
+
 pub fn write_html(
     messages: &[Msg],
     path: &Path,
@@ -110,6 +163,9 @@ main{max-width:960px;margin:0 auto;padding:18px 20px 80px}
 .txt{white-space:pre-wrap;word-break:break-word;flex:1}
 .search{width:100%;margin-top:8px;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text)}
 .hide{display:none}
+.mimg{max-width:420px;max-height:320px;border-radius:6px;display:block;margin:4px 0}
+.mvid{max-width:480px;border-radius:6px;display:block;margin:4px 0}
+.mfile{color:var(--me)}
 </style></head><body>"#,
     );
     s.push_str("<header><h1>");
@@ -140,7 +196,7 @@ main{max-width:960px;margin:0 auto;padding:18px 20px 80px}
             "<span class=\"who{}\">{}</span><span class=\"txt\">{}</span></div>",
             if is_sys { " sys" } else { "" },
             escape(&m.sender_label()),
-            escape(&text)
+            parts_html(m)
         ));
     }
     s.push_str("</main><script>");

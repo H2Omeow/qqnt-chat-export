@@ -3,8 +3,11 @@
 use crate::dbmod::{self, Chat};
 use crate::export;
 use crate::keyfind;
+use crate::media::MediaIndex;
 use crate::model::{Msg, Stats};
+use crate::state;
 use eframe::egui;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -15,6 +18,7 @@ enum Evt {
     Prepared(PathBuf),
     Loaded(Vec<Msg>, Stats),
     Key([u8; 16]),
+    NtData(PathBuf),
     Exported(PathBuf),
     Err(String),
     Done,
@@ -42,6 +46,12 @@ pub struct App {
     rx: Receiver<Evt>,
     auto_prepare: bool,
     auto_load: bool,
+    nt_data: Option<PathBuf>,
+    media: Option<MediaIndex>,
+    selected: Option<usize>,
+    textures: HashMap<PathBuf, egui::TextureHandle>,
+    export_filtered: bool,
+    incremental: bool,
 }
 
 impl App {
@@ -78,6 +88,12 @@ impl App {
             rx,
             auto_prepare: false,
             auto_load: true,
+            nt_data: None,
+            media: None,
+            selected: None,
+            textures: HashMap::new(),
+            export_filtered: false,
+            incremental: false,
         }
     }
 
@@ -141,6 +157,12 @@ impl App {
             })();
             match result {
                 Ok((plain, chats, key)) => {
+                    if let Some(parent) = db_dir.parent() {
+                        let nt_data = parent.join("nt_data");
+                        if nt_data.is_dir() {
+                            let _ = tx.send(Evt::NtData(nt_data));
+                        }
+                    }
                     let _ = tx.send(Evt::Chats(chats));
                     let _ = tx.send(Evt::Key(key));
                     let _ = tx.send(Evt::Prepared(plain));
@@ -166,10 +188,17 @@ impl App {
             return;
         };
         let chat = self.chats[idx].clone();
-        let Some(start_ts) = parse_day_start(&self.start_date) else {
+        let Some(mut start_ts) = parse_day_start(&self.start_date) else {
             self.status = "起始日期格式应为 YYYY-MM-DD".into();
             return;
         };
+        let kind_tag = chat_kind_tag(&chat);
+        if self.incremental {
+            if let Some(last) = state::load().chats.get(&state::key(kind_tag, chat.id)).copied() {
+                start_ts = start_ts.max(last + 1);
+                self.push_log(format!("增量：从上次导出位置之后开始（ts {}）", start_ts));
+            }
+        }
         self.busy = true;
         self.status = "加载消息中…".into();
         let tx = self.tx.clone();
@@ -198,29 +227,55 @@ impl App {
             self.status = "没有可导出的消息".into();
             return;
         }
-        let Some(stats) = self.stats.clone() else { return };
         let Some(idx) = self.group_idx else { return };
         let chat = self.chats[idx].clone();
         let group = chat.id;
         let name = chat.name.clone();
+        let kind_tag = chat_kind_tag(&chat).to_string();
         let dir = PathBuf::from(self.export_dir.trim());
-        let msgs = self.messages.clone();
+        let mut msgs = self.messages.clone();
+        if self.export_filtered && !self.filtered.is_empty() && self.filtered.len() < self.messages.len() {
+            msgs = self
+                .filtered
+                .iter()
+                .filter_map(|&i| self.messages.get(i).cloned())
+                .collect();
+        }
+        let stats = Stats::from(&msgs);
+        let nt_data = self.nt_data.clone();
         let tx = self.tx.clone();
         self.busy = true;
-        self.status = "导出中…".into();
+        self.status = format!("导出中（{} 条）…", msgs.len());
         std::thread::spawn(move || {
-            let r = (|| -> Result<PathBuf, String> {
+            let r = (|| -> Result<(PathBuf, usize, usize), String> {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let mut copied = 0;
+                let mut missing = 0;
+                if let Some(nt_data) = &nt_data {
+                    let index = MediaIndex::scan(nt_data);
+                    if !index.is_empty() {
+                        let (c, m) = crate::media::attach(&mut msgs, &index, &dir);
+                        copied = c;
+                        missing = m;
+                    }
+                }
                 let safe = format!("{}_{}", group, sanitize(&name));
                 let base = dir.join(safe);
                 export::write_txt(&msgs, &base.with_extension("txt"))?;
                 export::write_json(&msgs, &base.with_extension("json"))?;
                 export::write_html(&msgs, &base.with_extension("html"), &name, &stats, group)?;
                 export::write_stats(&stats, &base.with_extension("stats.json"))?;
-                Ok(dir)
+                if let Some(last) = msgs.iter().map(|m| m.ts).max() {
+                    state::mark(&kind_tag, group, last);
+                }
+                Ok((dir, copied, missing))
             })();
             match r {
-                Ok(p) => {
+                Ok((p, copied, missing)) => {
+                    let _ = tx.send(Evt::Log(format!(
+                        "媒体：已复制 {} 个，本地缺失 {} 个（缺失的只显示文件名）",
+                        copied, missing
+                    )));
                     let _ = tx.send(Evt::Exported(p));
                 }
                 Err(e) => {
@@ -243,6 +298,11 @@ impl App {
                     if self.group_idx.is_none() && !self.chats.is_empty() {
                         self.group_idx = Some(0);
                     }
+                }
+                Evt::NtData(p) => {
+                    self.media = Some(MediaIndex::scan(&p));
+                    self.nt_data = Some(p);
+                    self.textures.clear();
                 }
                 Evt::Prepared(p) => {
                     self.plain = Some(p);
@@ -354,6 +414,10 @@ impl App {
                     .to_string();
             }
         });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.incremental, "增量（接上次）");
+            ui.checkbox(&mut self.export_filtered, "只导出筛选结果");
+        });
         ui.add_space(6.0);
         if ui.add_sized([ui.available_width(), 24.0], egui::Button::new("加载消息")).clicked() {
             self.start_load();
@@ -445,7 +509,8 @@ impl App {
                 for idx in range {
                     let Some(&mi) = self.filtered.get(idx) else { continue };
                     let m = &self.messages[mi];
-                    ui.horizontal(|ui| {
+                    let selected = self.selected == Some(mi);
+                    let r = ui.horizontal(|ui| {
                         ui.monospace(m.time());
                         ui.add_space(4.0);
                         let who = m.sender_label();
@@ -460,8 +525,87 @@ impl App {
                         ui.label(":");
                         ui.label(m.display_text());
                     });
+                    if r.response.interact(egui::Sense::click()).clicked() {
+                        self.selected = Some(mi);
+                    }
+                    if selected {
+                        ui.painter().rect_stroke(
+                            r.response.rect,
+                            2.0,
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(90, 130, 200)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
             });
+    }
+}
+
+impl App {
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("消息详情");
+            if ui.small_button("关闭").clicked() {
+                self.selected = None;
+            }
+        });
+        ui.separator();
+        let Some(sel) = self.selected else { return };
+        let Some(m) = self.messages.get(sel).cloned() else {
+            self.selected = None;
+            return;
+        };
+        ui.label(format!("{} {}", m.day(), m.time()));
+        ui.label(egui::RichText::new(m.sender_label()).strong());
+        ui.separator();
+        for p in &m.parts {
+            if p.kind == "image" {
+                if let Some(md5) = &p.md5 {
+                    self.show_image(ui, md5);
+                }
+                if let Some(name) = &p.name {
+                    ui.label(egui::RichText::new(name).small().weak());
+                }
+            } else if p.kind == "voice" || p.kind == "video" || p.kind == "file" {
+                ui.label(&p.text);
+            } else {
+                ui.label(&p.text);
+            }
+            if let Some(rel) = &p.rel {
+                ui.label(egui::RichText::new(format!("已导出: {}", rel)).small().weak());
+            }
+        }
+    }
+
+    fn show_image(&mut self, ui: &mut egui::Ui, md5: &str) {
+        let Some(index) = &self.media else {
+            ui.label("点击「准备数据」后可预览图片");
+            return;
+        };
+        let Some(path) = index.resolve(md5) else {
+            ui.label("本地未找到该图片（可能未下载）");
+            return;
+        };
+        if let Some(t) = self.textures.get(&path) {
+            ui.image(egui::load::SizedTexture::new(t.id(), t.size_vec2()));
+            return;
+        }
+        match image::open(&path) {
+            Ok(img) => {
+                let img = img.thumbnail(520, 400);
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                let tex = ui
+                    .ctx()
+                    .load_texture(path.display().to_string(), color, Default::default());
+                ui.image(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()));
+                self.textures.insert(path, tex);
+            }
+            Err(e) => {
+                ui.label(format!("图片解码失败: {}", e));
+            }
+        }
     }
 }
 
@@ -487,6 +631,13 @@ impl eframe::App for App {
             .default_width(340.0)
             .width_range(300.0..=520.0)
             .show(ctx, |ui| self.side_panel(ui));
+        if self.selected.is_some() {
+            egui::SidePanel::right("inspector")
+                .resizable(true)
+                .default_width(340.0)
+                .width_range(260.0..=600.0)
+                .show(ctx, |ui| self.inspector(ui));
+        }
         egui::CentralPanel::default().show(ctx, |ui| self.central(ui));
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -514,6 +665,13 @@ fn parse_day_start(s: &str) -> Option<i64> {
     let d = chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()?;
     let dt = d.and_hms_opt(0, 0, 0)?;
     Some(chrono::Local.from_local_datetime(&dt).single()?.timestamp())
+}
+
+fn chat_kind_tag(c: &Chat) -> &'static str {
+    match c.kind {
+        dbmod::ChatKind::Group => "group",
+        dbmod::ChatKind::Friend => "friend",
+    }
 }
 
 fn sanitize(s: &str) -> String {

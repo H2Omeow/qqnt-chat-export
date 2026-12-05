@@ -1,8 +1,8 @@
-# QQNT Chat Export (Linux · read-only)
+# QQNT Chat Export (Linux / Windows · read-only)
 
 [中文说明](README.md)
 
-Export your own QQ NT (Linux QQ) chat history to **TXT / JSON / HTML** without
+Export your own QQ NT (Linux QQ or Windows QQ) chat history to **TXT / JSON / HTML** without
 logging in again, without modifying the QQ client, and without implementing any
 QQ protocol. QQ is only *read*: the tool copies its local database files,
 decrypts them with the passphrase recovered from the running client's memory,
@@ -182,14 +182,16 @@ in [`docs/FORMAT.md`](docs/FORMAT.md).
    strings, and tests each against a 17 KB copy of `settings.db` through a real
    SQLCipher build — a wrong key simply fails the page-1 HMAC, so verification
    is exact, not heuristic.
-2. **Snapshot** — the main database is 2 GB and constantly written. Pausing QQ
-   briefly with `SIGSTOP` makes the `db` + `db-wal` pair consistent.
+2. **Snapshot** — the main database is large (typically 1–2 GB) and constantly
+   written. Pausing QQ briefly (Linux `SIGSTOP` / Windows `SuspendThread`) makes
+   the `db` + `db-wal` pair consistent.
 3. **Header strip + WAL replay** — the 1024-byte preamble is removed and
    committed WAL frames are re-applied (`src/strip_wal.py`), so no recent
    message is lost and no torn page is read.
-4. **Decrypt + export** — SQLCipher exports a plaintext copy; one SQL query
-   selects the group rows; the Python renderer decodes the protobuf body and
-   writes TXT/JSON/HTML.
+4. **Decrypt + export** — decrypted pages are written to a plaintext copy
+   (native Rust implementation or a SQLCipher build); one SQL query selects the
+   rows of the chosen group/friend chat; the renderer decodes the protobuf body
+   and writes TXT/JSON/HTML.
 
 Everything runs locally. No network access, no login, no third-party service.
 

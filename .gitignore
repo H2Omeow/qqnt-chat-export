@@ -1,0 +1,12 @@
+.build/
+tools/
+__pycache__/
+*.pyc
+*.db
+*.db-*
+*.raw
+*.clear.db
+qq-export-*/
+out/
+.venv/
+*.tsv

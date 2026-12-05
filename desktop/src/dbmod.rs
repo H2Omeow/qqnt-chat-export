@@ -67,16 +67,43 @@ pub fn candidate_dirs() -> Vec<PathBuf> {
     }
     if let Some(docs) = dirs::document_dir() {
         let tf = docs.join("Tencent Files");
-        if let Ok(rd) = std::fs::read_dir(&tf) {
-            for e in rd.flatten() {
-                for sub in ["nt_qq", "nt_qq/nt_db"] {
-                    push_if(e.path().join(sub));
-                    push_if(e.path().join(sub).join("nt_db"));
-                }
+        if tf.is_dir() {
+            let mut found = Vec::new();
+            scan_for_nt_db(&tf, 5, &mut found);
+            for p in found {
+                push_if(p);
             }
         }
     }
     out
+}
+
+/// Depth-limited search for a directory named `nt_db` that holds `nt_msg.db`.
+fn scan_for_nt_db(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if name == "nt_db" {
+            if looks_like_nt_db(&p) && !out.contains(&p) {
+                out.push(p);
+            }
+            continue;
+        }
+        if matches!(
+            name.as_str(),
+            "cache" | "temp" | "tmp" | "node_modules" | "crashpad" | "log" | "logs"
+        ) {
+            continue;
+        }
+        scan_for_nt_db(&p, depth - 1, out);
+    }
 }
 
 pub fn detect_nt_db() -> Option<PathBuf> {
@@ -92,6 +119,7 @@ struct QqPause {
 
 impl QqPause {
     fn new() -> QqPause {
+        #[allow(unused_mut)]
         let mut pids = Vec::new();
         #[cfg(target_os = "linux")]
         {

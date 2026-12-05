@@ -40,6 +40,8 @@ pub struct App {
     busy: bool,
     tx: Sender<Evt>,
     rx: Receiver<Evt>,
+    auto_prepare: bool,
+    auto_load: bool,
 }
 
 impl App {
@@ -69,11 +71,13 @@ impl App {
             filter_dirty: true,
             stats: None,
             plain: None,
-            status: "就绪：选择数据目录后点击「准备数据」".into(),
+            status: "就绪：确认数据目录后点击「准备数据」".into(),
             log: Vec::new(),
             busy: false,
             tx,
             rx,
+            auto_prepare: false,
+            auto_load: true,
         }
     }
 
@@ -92,6 +96,15 @@ impl App {
         if !db_dir.is_dir() {
             self.status = format!("数据目录不存在: {}", db_dir.display());
             return;
+        }
+        if let Some(free) = free_bytes(&work_dir_path(&self.work_dir)) {
+            if free < 5 * GB {
+                self.status = format!(
+                    "磁盘剩余 {}，至少需要 5 GB 临时空间（快照+解密副本），请先清理磁盘",
+                    crate::export::human_bytes(free)
+                );
+                return;
+            }
         }
         self.busy = true;
         self.status = "准备中：冻结快照 → 取密钥 → 解密（大库可能需要几分钟）".into();
@@ -224,6 +237,10 @@ impl App {
                         "数据就绪：{} 个群。选择群和起始日期后点「加载消息」",
                         self.groups.len()
                     );
+                    if self.auto_load && self.group_idx.is_some() {
+                        self.auto_load = false;
+                        self.start_load();
+                    }
                 }
                 Evt::Loaded(msgs, stats) => {
                     self.messages = msgs;
@@ -269,7 +286,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("QQNT 聊天记录导出器");
             ui.add_space(12.0);
             if ui.button("检测 QQ 数据目录").clicked() {
@@ -280,8 +297,11 @@ impl App {
                 self.push_log(format!("候选目录: {:?}", cands));
             }
             ui.label("数据目录:");
-            ui.add(egui::TextEdit::singleline(&mut self.db_dir).desired_width(420.0));
-            if ui.button("准备数据").clicked() {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.db_dir)
+                    .desired_width(if ui.available_width() > 640.0 { 420.0 } else { 260.0 }),
+            );
+            if ui.add_sized([96.0, 22.0], egui::Button::new("准备数据")).clicked() {
                 self.start_prepare();
             }
             if self.busy {
@@ -322,7 +342,7 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        if ui.button("加载消息").clicked() {
+        if ui.add_sized([ui.available_width(), 24.0], egui::Button::new("加载消息")).clicked() {
             self.start_load();
         }
         ui.separator();
@@ -346,8 +366,15 @@ impl App {
         }
         ui.separator();
         ui.label("导出目录:");
-        ui.add(egui::TextEdit::singleline(&mut self.export_dir).desired_width(260.0));
-        if ui.button("导出 TXT / JSON / HTML").clicked() {
+        ui.add(
+            egui::TextEdit::singleline(&mut self.export_dir)
+                .desired_width(f32::max(160.0, ui.available_width() - 8.0)),
+        );
+        ui.add_space(2.0);
+        if ui
+            .add_sized([ui.available_width(), 24.0], egui::Button::new("导出 TXT / JSON / HTML"))
+            .clicked()
+        {
             self.start_export();
         }
         ui.separator();
@@ -396,6 +423,10 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        if self.auto_prepare && !self.busy && self.groups.is_empty() {
+            self.auto_prepare = false;
+            self.start_prepare();
+        }
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top_bar(ui));
         egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -408,7 +439,8 @@ impl eframe::App for App {
         });
         egui::SidePanel::left("left")
             .resizable(true)
-            .default_width(320.0)
+            .default_width(340.0)
+            .width_range(300.0..=520.0)
             .show(ctx, |ui| self.side_panel(ui));
         egui::CentralPanel::default().show(ctx, |ui| self.central(ui));
         if self.busy {
@@ -456,12 +488,22 @@ fn sanitize(s: &str) -> String {
 
 // ------------------------------------------------------------------- fonts
 
+fn windir_font(name: &str) -> Option<String> {
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    Some(format!("{dir}\\Fonts\\{name}"))
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let candidates = [
         std::env::var("QQNT_GUI_FONT").ok(),
         Some("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string()),
         Some("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".to_string()),
         Some("/usr/share/fonts/truetype/fonts-japanese-gothic.ttf".to_string()),
+        windir_font("msyh.ttc"),
+        windir_font("msyhbd.ttc"),
+        windir_font("simhei.ttf"),
+        windir_font("simsun.ttc"),
+        windir_font("Deng.ttf"),
         Some("C:/Windows/Fonts/msyh.ttc".to_string()),
         Some("C:/Windows/Fonts/simhei.ttf".to_string()),
         Some("C:/Windows/Fonts/simsun.ttc".to_string()),
@@ -571,5 +613,32 @@ mod tests {
         let off = u32::from_be_bytes(data[12..16].try_into().unwrap()) as usize;
         assert_eq!(&ttf[..4], &data[off..off + 4]);
         assert!(&ttf[4..6] != [0u8, 0u8]);
+    }
+}
+
+const GB: u64 = 1024 * 1024 * 1024;
+
+fn work_dir_path(s: &str) -> PathBuf {
+    PathBuf::from(s.trim())
+}
+
+/// Free bytes on the filesystem holding `path` (Linux; None elsewhere).
+fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let p = if path.exists() { path.to_path_buf() } else { path.parent()?.to_path_buf() };
+        let out = std::process::Command::new("df")
+            .arg("-B1")
+            .arg("--output=avail")
+            .arg(p)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines().nth(1)?.trim().parse::<u64>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
     }
 }

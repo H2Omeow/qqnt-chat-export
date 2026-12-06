@@ -53,6 +53,7 @@ pub struct App {
     nt_data: Option<PathBuf>,
     media: Option<MediaIndex>,
     selected: Option<usize>,
+    viewer: Option<ImageViewer>,
     textures: HashMap<PathBuf, egui::TextureHandle>,
     export_filtered: bool,
     incremental: bool,
@@ -138,6 +139,7 @@ impl App {
             nt_data: None,
             media: None,
             selected: None,
+            viewer: None,
             textures: HashMap::new(),
             export_filtered: false,
             incremental: false,
@@ -1474,27 +1476,195 @@ impl App {
             ui.label("本地未找到该图片（可能未下载）");
             return;
         };
-        if let Some(t) = self.textures.get(&path) {
-            ui.image(egui::load::SizedTexture::new(t.id(), t.size_vec2()));
-            return;
-        }
-        match image::open(&path) {
-            Ok(img) => {
-                let img = img.thumbnail(520, 400);
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                let tex =
-                    ui.ctx()
+        let tex = if let Some(t) = self.textures.get(&path) {
+            t.clone()
+        } else {
+            match image::open(&path) {
+                Ok(img) => {
+                    let img = img.thumbnail(520, 400);
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    let tex = ui
+                        .ctx()
                         .load_texture(path.display().to_string(), color, Default::default());
-                ui.image(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()));
-                self.textures.insert(path, tex);
+                    self.textures.insert(path.clone(), tex.clone());
+                    tex
+                }
+                Err(e) => {
+                    ui.label(format!("图片解码失败: {}", e));
+                    return;
+                }
             }
-            Err(e) => {
-                ui.label(format!("图片解码失败: {}", e));
-            }
+        };
+        let resp = ui
+            .add(
+                egui::Image::new(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()))
+                    .sense(egui::Sense::click())
+                    .fit_to_exact_size(tex.size_vec2()),
+            )
+            .on_hover_text(tr(self.lang_en, "点击查看大图", "click to view larger"));
+        if resp.clicked() {
+            self.open_viewer(path);
         }
     }
+
+    /// Open the full-screen viewer for `path`, with all chat images as siblings.
+    fn open_viewer(&mut self, path: std::path::PathBuf) {
+        let mut siblings = Vec::new();
+        for m in &self.messages {
+            for p in &m.parts {
+                if p.kind != "image" {
+                    continue;
+                }
+                let Some(index) = &self.media else { continue };
+                if let Some(md5) = &p.md5 {
+                    if let Some(p) = index.resolve(md5) {
+                        siblings.push(p);
+                    }
+                }
+            }
+        }
+        let pos = siblings.iter().position(|p| *p == path).unwrap_or(0);
+        self.viewer = Some(ImageViewer {
+            name: path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "image".into()),
+            path,
+            zoom: 1.0,
+            offset: egui::Vec2::ZERO,
+            tex: None,
+            siblings,
+            pos,
+        });
+    }
+
+    /// Draw the full-screen image viewer window (called once per frame).
+    fn viewer_ui(&mut self, ctx: &egui::Context) {
+        let en = self.lang_en;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.viewer = None;
+            return;
+        }
+        let Some(mut v) = self.viewer.take() else { return };
+        let mut action_next = 0i32;
+        let mut close = false;
+        let mut save_as = false;
+        let mut zoom_delta = 0.0f32;
+        egui::Window::new(&v.name)
+            .id(egui::Id::new("qqnt-image-viewer"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([900.0, 660.0])
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button(tr(en, "保存为…", "Save as…")).clicked() {
+                        save_as = true;
+                    }
+                    if ui.button(tr(en, "上一张", "Prev")).clicked() {
+                        action_next = -1;
+                    }
+                    if ui.button(tr(en, "下一张", "Next")).clicked() {
+                        action_next = 1;
+                    }
+                    if ui.button(tr(en, "关闭", "Close")).clicked() {
+                        close = true;
+                    }
+                    ui.label(format!(
+                        "{} / {}  ·  {:.0}%",
+                        v.pos + 1,
+                        v.siblings.len().max(1),
+                        v.zoom * 100.0
+                    ));
+                });
+                ui.separator();
+                let avail = ui.available_size();
+                let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+                if resp.dragged() {
+                    v.offset += resp.drag_delta();
+                }
+                zoom_delta = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+                if resp.double_clicked() {
+                    v.zoom = 1.0;
+                    v.offset = egui::Vec2::ZERO;
+                }
+                if v.tex.is_none() {
+                    if let Ok(img) = image::open(&v.path) {
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                        let tex = ui.ctx().load_texture(
+                            v.path.display().to_string(),
+                            color,
+                            Default::default(),
+                        );
+                        v.tex = Some((tex, size));
+                    }
+                }
+                if let Some((tex, size)) = &v.tex {
+                    let orig = egui::Vec2::new(size[0] as f32, size[1] as f32);
+                    let fit = (avail.x / orig.x).min(avail.y / orig.y).min(1.0);
+                    let scale = (fit * v.zoom).max(0.02);
+                    let sz = orig * scale;
+                    let center = rect.center() + v.offset;
+                    let img_rect = egui::Rect::from_center_size(center, sz);
+                    ui.painter().with_clip_rect(rect).image(
+                        tex.id(),
+                        img_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    ui.label(tr(en, "无法解码该图片", "cannot decode image"));
+                }
+            });
+        if zoom_delta.abs() > 0.1 {
+            v.zoom = (v.zoom * (1.0 + zoom_delta * 0.0015)).clamp(0.05, 20.0);
+        }
+        if action_next != 0 && !v.siblings.is_empty() {
+            let n = v.siblings.len() as i32;
+            v.pos = ((v.pos as i32 + action_next).rem_euclid(n)) as usize;
+            v.path = v.siblings[v.pos].clone();
+            v.name = v
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "image".into());
+            v.tex = None;
+            v.zoom = 1.0;
+            v.offset = egui::Vec2::ZERO;
+        }
+        if save_as {
+            let mut dialog = rfd::FileDialog::new().set_file_name(&v.name);
+            if let Some(dir) = v.path.parent() {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(dest) = dialog.save_file() {
+                match std::fs::copy(&v.path, &dest) {
+                    Ok(_) => self.push_log(format!("已保存：{}", dest.display())),
+                    Err(e) => self.push_log(format!("保存失败：{e}")),
+                }
+            }
+        }
+        if close {
+            self.viewer = None;
+        } else {
+            self.viewer = Some(v);
+        }
+    }
+}
+
+/// Full-screen image viewer with zoom / pan / save / next-prev.
+struct ImageViewer {
+    path: std::path::PathBuf,
+    name: String,
+    zoom: f32,
+    offset: egui::Vec2,
+    tex: Option<(egui::TextureHandle, [usize; 2])>,
+    siblings: Vec<std::path::PathBuf>,
+    pos: usize,
 }
 
 impl eframe::App for App {
@@ -1507,6 +1677,13 @@ impl eframe::App for App {
             ));
         }
         self.drain_events(ctx);
+        if self.viewer.is_none() {
+            if let Ok(p) = std::env::var("QQNT_AUTO_VIEWER") {
+                if !p.is_empty() {
+                    self.open_viewer(std::path::PathBuf::from(p));
+                }
+            }
+        }
         if self.auto_prepare && !self.busy && self.chats.is_empty() {
             self.auto_prepare = false;
             self.start_prepare();
@@ -1551,6 +1728,7 @@ impl eframe::App for App {
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        self.viewer_ui(ctx);
     }
 }
 

@@ -1324,6 +1324,79 @@ fn raw_text(raw: &[u8]) -> String {
     out
 }
 
+/// Decode animated GIF/WebP into textures (capped so memory stays reasonable).
+fn load_animation(
+    ctx: &egui::Context,
+    path: &std::path::Path,
+    out: &mut Vec<(egui::TextureHandle, f32)>,
+) {
+    use image::AnimationDecoder;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let frames: Vec<image::Frame> = match ext.as_str() {
+        "gif" => {
+            let Ok(f) = std::fs::File::open(path) else { return };
+            let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)) else {
+                return;
+            };
+            dec.into_frames().collect_frames().unwrap_or_default()
+        }
+        "webp" => {
+            let Ok(f) = std::fs::File::open(path) else { return };
+            let Ok(dec) = image::codecs::webp::WebPDecoder::new(std::io::BufReader::new(f)) else {
+                return;
+            };
+            if !dec.has_animation() {
+                return;
+            }
+            dec.into_frames().collect_frames().unwrap_or_default()
+        }
+        _ => return,
+    };
+    if frames.len() < 2 || frames.len() > 400 {
+        return;
+    }
+    for (i, frame) in frames.into_iter().enumerate() {
+        let delay = frame.delay().numer_denom_ms().0 as f32 / 1000.0;
+        let img = image::DynamicImage::ImageRgba8(frame.into_buffer());
+        let img = if i == 0 { img } else { img };
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let tex = ctx.load_texture(
+            format!("{}#{}", path.display(), i),
+            color,
+            Default::default(),
+        );
+        out.push((tex, if delay > 0.0 { delay } else { 0.1 }));
+    }
+}
+
+/// Extract (and cache) a first-frame thumbnail for a video file with ffmpeg.
+fn video_thumbnail(path: &std::path::Path, md5: &str) -> Option<std::path::PathBuf> {
+    let cache = dirs::cache_dir()?.join("qqnt-desktop/thumb");
+    std::fs::create_dir_all(&cache).ok()?;
+    let out = cache.join(format!("video-{md5}.png"));
+    if out.is_file() {
+        return Some(out);
+    }
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-ss", "0", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", "scale=480:-2"])
+        .arg(&out)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(st) if st.success() && out.is_file() => Some(out),
+        _ => None,
+    }
+}
+
 /// Open a file or folder with the platform's default handler.
 fn open_path(p: &std::path::Path) -> Result<(), String> {
     use std::process::Command;
@@ -1541,15 +1614,53 @@ impl App {
                     self.show_image(ui, md5);
                 }
             } else if p.kind == "voice" || p.kind == "video" || p.kind == "file" {
-                ui.label(
-                    egui::RichText::new(tr(
-                        en,
-                        "用系统播放器/程序打开上面的「打开」",
-                        "use \"open\" above to play with the system app",
-                    ))
-                    .small()
-                    .weak(),
-                );
+                let mut shown = false;
+                if p.kind == "video" {
+                    let vid = p
+                        .local
+                        .as_ref()
+                        .map(std::path::PathBuf::from)
+                        .filter(|p| p.is_file())
+                        .or_else(|| {
+                            p.md5
+                                .as_ref()
+                                .and_then(|m| self.media.as_ref()?.resolve(m))
+                        });
+                    if let (Some(vid), Some(md5)) = (vid, p.md5.clone().or(p.name.clone())) {
+                        if let Some(thumb) = video_thumbnail(&vid, &md5) {
+                            if let Ok(im) = image::open(&thumb) {
+                                let im = im.thumbnail(480, 320);
+                                let rgba = im.to_rgba8();
+                                let size = [rgba.width() as usize, rgba.height() as usize];
+                                let color = egui::ColorImage::from_rgba_unmultiplied(
+                                    size,
+                                    rgba.as_raw(),
+                                );
+                                let tex = ui.ctx().load_texture(
+                                    format!("vthumb:{}", thumb.display()),
+                                    color,
+                                    Default::default(),
+                                );
+                                ui.image(egui::load::SizedTexture::new(
+                                    tex.id(),
+                                    tex.size_vec2(),
+                                ));
+                                shown = true;
+                            }
+                        }
+                    }
+                }
+                if !shown {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            en,
+                            "用系统播放器/程序打开上面的「打开」",
+                            "use \"open\" above to play with the system app",
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
             }
             if let Some(rel) = &p.rel {
                 ui.label(
@@ -1670,6 +1781,10 @@ impl App {
             zoom: 1.0,
             offset: egui::Vec2::ZERO,
             tex: None,
+            frames: Vec::new(),
+            frame_at: 0.0,
+            frame_idx: 0,
+            tried_anim: false,
             siblings,
             pos,
         });
@@ -1727,7 +1842,11 @@ impl App {
                     v.zoom = 1.0;
                     v.offset = egui::Vec2::ZERO;
                 }
-                if v.tex.is_none() {
+                if v.frames.is_empty() && !v.tried_anim {
+                    v.tried_anim = true;
+                    load_animation(ui.ctx(), &v.path, &mut v.frames);
+                }
+                if v.frames.is_empty() && v.tex.is_none() {
                     if let Ok(img) = image::open(&v.path) {
                         let rgba = img.to_rgba8();
                         let size = [rgba.width() as usize, rgba.height() as usize];
@@ -1740,7 +1859,35 @@ impl App {
                         v.tex = Some((tex, size));
                     }
                 }
-                if let Some((tex, size)) = &v.tex {
+                if !v.frames.is_empty() {
+                    let now = ui.ctx().input(|i| i.time);
+                    if v.frame_at == 0.0 {
+                        v.frame_at = now;
+                    }
+                    let delay = v.frames[v.frame_idx].1.max(0.02);
+                    let mut elapsed = now - v.frame_at;
+                    while elapsed >= delay as f64 {
+                        elapsed -= delay as f64;
+                        v.frame_idx = (v.frame_idx + 1) % v.frames.len();
+                        v.frame_at = now - elapsed;
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(
+                        (v.frames[v.frame_idx].1.max(0.02) as f64 - elapsed).max(0.0) as f32,
+                    ));
+                    let tex = &v.frames[v.frame_idx].0;
+                    let size = tex.size_vec2();
+                    let orig = egui::Vec2::new(size.x, size.y);
+                    let fit = (avail.x / orig.x).min(avail.y / orig.y).min(1.0);
+                    let scale = (fit * v.zoom).max(0.02);
+                    let center = rect.center() + v.offset;
+                    let img_rect = egui::Rect::from_center_size(center, orig * scale);
+                    ui.painter().with_clip_rect(rect).image(
+                        tex.id(),
+                        img_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else if let Some((tex, size)) = &v.tex {
                     let orig = egui::Vec2::new(size[0] as f32, size[1] as f32);
                     let fit = (avail.x / orig.x).min(avail.y / orig.y).min(1.0);
                     let scale = (fit * v.zoom).max(0.02);
@@ -1770,6 +1917,8 @@ impl App {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "image".into());
             v.tex = None;
+            v.frames.clear();
+            v.tried_anim = false;
             v.zoom = 1.0;
             v.offset = egui::Vec2::ZERO;
         }
@@ -1800,6 +1949,11 @@ struct ImageViewer {
     zoom: f32,
     offset: egui::Vec2,
     tex: Option<(egui::TextureHandle, [usize; 2])>,
+    /// animated frames (GIF/WebP): texture + delay seconds.
+    frames: Vec<(egui::TextureHandle, f32)>,
+    frame_at: f64,
+    frame_idx: usize,
+    tried_anim: bool,
     siblings: Vec<std::path::PathBuf>,
     pos: usize,
 }

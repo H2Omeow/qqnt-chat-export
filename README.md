@@ -37,12 +37,13 @@
 ## Windows / macOS
 
 - **Windows 10/11**：下载 `qqnt-desktop-<ver>-windows-x86_64.zip` 解压即用，或 `...-setup.exe` 安装；首次运行 SmartScreen 可能提示，选择「更多信息 → 仍要运行」。本项目不做代码签名。
-- **macOS**：暂无预编译包；`cd desktop && cargo build --release` 自行构建（`QQNT_*` 路径探测支持 macOS 的 QQ 数据目录）。
+- **macOS**：自 v1.0.1 起提供 `qqnt-desktop-<ver>-macos-aarch64.tar.gz`（Apple Silicon）与 `macos-x86_64.tar.gz`（Intel），均未签名；若 Gatekeeper 拦截可 `xattr -dr com.apple.quarantine qqnt-desktop`，或源码构建。
 
 ## 已知限制
 
 - SILK 语音（`.silk`）需要专用解码器；当前版本提供「用系统程序打开」，不内置转码。
 - 预编译包未做 Windows 代码签名，SmartScreen 会提示；macOS 暂无预编译包（可 `cargo build --release` 自建）。
+- 数据库索引损坏时可用 `--cli --repair-index` 重建明文库（不可恢复真正损坏的表页，会跳过）。
 - 增量解密暂以「明文库 mtime/size 复用」实现；QQ 升级后的参数差异目前通过设置页展示参数、报错提示排查。
 
 ## 环境要求

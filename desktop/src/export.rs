@@ -614,6 +614,53 @@ fn put32(out: &mut Vec<u8>, v: u32) {
 }
 
 /// Pack `<out>/media/*` into a store-only zip (no external crates).
+/// Export every merged/forwarded message as a standalone HTML page in
+/// `<out_dir>/forwards/`. Returns how many pages were written.
+pub fn write_forwards_dir(
+    messages: &[Msg],
+    out_dir: &Path,
+    chat_name: &str,
+) -> Result<usize, String> {
+    let dir = out_dir.join("forwards");
+    let mut count = 0usize;
+    for m in messages {
+        for (idx, p) in m.parts.iter().enumerate() {
+            if !matches!(p.kind.as_str(), "forward" | "forward_old") {
+                continue;
+            }
+            let lines = crate::model::forward_lines(p);
+            if lines.is_empty() {
+                continue;
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let mut body = String::new();
+            for line in &lines {
+                body.push_str("<div class=\"fwd-line\">");
+                body.push_str(&escape(line));
+                body.push_str("</div>\n");
+            }
+            let title = format!("{} · {} · 合并转发", chat_name, m.day());
+            let page = format!(
+                "<!DOCTYPE html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>{}</title>\
+<style>body{{background:#f6f7f9;color:#1b1c1e;font:15px/1.7 system-ui,sans-serif;margin:24px auto;max-width:860px;padding:0 16px}}\
+h1{{font-size:18px}} .fwd-line{{background:#fff;border:1px solid #e4e6eb;border-radius:8px;padding:6px 10px;margin:6px 0;white-space:pre-wrap}}\
+.meta{{color:#666;font-size:13px}}</style></head><body>\
+<h1>{}</h1><p class=\"meta\">{} · {} · 合并转发（{} 条）</p>{}</body></html>",
+                escape(&title),
+                escape(&m.sender_label()),
+                escape(&m.day()),
+                escape(&m.time()),
+                lines.len(),
+                body
+            );
+            let name = format!("{}-{}-{}.html", m.day(), m.time().replace(':', ""), idx);
+            std::fs::write(dir.join(name), page).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 pub fn zip_media(out_dir: &Path, zip_path: &Path) -> Result<usize, String> {
     let media = out_dir.join("media");
     if !media.is_dir() {
@@ -854,6 +901,37 @@ mod tests {
         assert_eq!(&bytes[14..18], &0x3524_41C2u32.to_le_bytes()); // crc32("abc")
         assert!(bytes.windows(4).any(|w| w == b"PK\x05\x06"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forwards_dir_writes_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = r##"<msg><item><title>群聊的聊天记录</title><title>Alice: hello</title><title>Bob: world</title></item></msg>"##;
+        let part = Part {
+            kind: "forward_old".into(),
+            text: "[合并转发] demo".into(),
+            raw: Some(xml.as_bytes().to_vec()),
+            ..Default::default()
+        };
+        let msg = Msg {
+            ts: 1_797_000_000,
+            nick: "A".into(),
+            seq: 1,
+            parts: vec![part],
+            ..Default::default()
+        };
+        let n = write_forwards_dir(&[msg], dir.path(), "demo").unwrap();
+        assert_eq!(n, 1);
+        let sub = dir.path().join("forwards");
+        let file = std::fs::read_dir(&sub)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let html = std::fs::read_to_string(file).unwrap();
+        assert!(html.contains("Alice: hello"), "{html}");
+        assert!(!html.contains("群聊的聊天记录"), "{html}");
     }
 
     #[test]

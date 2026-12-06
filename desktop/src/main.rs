@@ -8,6 +8,7 @@ mod export;
 mod keyfind;
 mod media;
 mod model;
+mod repair;
 mod state;
 mod wire;
 
@@ -46,6 +47,7 @@ CLI:\n  qqnt-desktop --cli [--db-dir DIR] [--key-file FILE]\n\
       [--out DIR] [--work DIR] [--list-chats]\n\
       [--since-last] [--like TEXT] [--regex] [--no-media]\n\
       [--end YYYY-MM-DD] [--type text|image|voice|video|file|system|other]\n\
+      [--redact] [--single-html] [--pdf] [--forwards] [--repair-index]\n\
 Root helper:\n  sudo qqnt-desktop --cli --extract-key [--db-dir DIR] [--key-out FILE]\n\
       [--owner UID:GID]\n\n\
 Notes:\n\
@@ -160,6 +162,23 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let (nt_plain, gi_plain, profile_plain) =
         dbmod::decrypt_direct(&db_dir, &work, &key, &mut log)?;
     let chats = dbmod::load_chats(&nt_plain, &gi_plain, &profile_plain)?;
+
+    if args.iter().any(|a| a == "--repair-index") {
+        let dst = work.join("nt_msg_repaired.db");
+        log(format!(
+            "repairing {} -> {}",
+            nt_plain.display(),
+            dst.display()
+        ));
+        let (copied, skipped) = repair::repair_db(&nt_plain, &dst, &mut log)?;
+        log(format!(
+            "repaired: {} tables copied, {} objects skipped -> {}",
+            copied,
+            skipped,
+            dst.display()
+        ));
+        return Ok(());
+    }
 
     if args
         .iter()
@@ -331,6 +350,10 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         }
     }
     export::write_stats(&stats, &base.with_extension("stats.json"))?;
+    if args.iter().any(|a| a == "--forwards") {
+        let n = export::write_forwards_dir(&msgs, &out_dir, &name)?;
+        log(format!("wrote {} standalone forward page(s)", n));
+    }
     let zipped = export::zip_media(&out_dir, &base.with_extension("media.zip")).unwrap_or(0);
     log(format!("packed {} media files into media.zip", zipped));
     if let Some(last) = msgs.iter().map(|m| m.ts).max() {

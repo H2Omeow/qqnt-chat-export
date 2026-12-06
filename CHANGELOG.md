@@ -3,6 +3,13 @@
 本项目遵循语义化版本。发布在 [Releases](https://github.com/H2Omeow/qqnt-chat-export/releases)，
 每个标签都会在 4 种原生 runner（Linux/Windows × x86_64/aarch64）上重新构建并附带 SHA256SUMS。
 
+## v1.0.1
+
+- **索引修复工具**：`--cli --repair-index` 把明文库重建为新库（自动跳过虚拟表与坏索引；对部分损坏的表按 rowid 自适应分块抢救），修复后 `PRAGMA integrity_check` 通过，可直接用于导出。
+- **合并转发单独导出**：`--forwards` 在 `forwards/` 下为每条合并转发生成独立 HTML 页面（含发送者与时间）。
+- **macOS 预编译包**：CI 增加 `macos-14`（Apple Silicon）与 `macos-13`（Intel）构建，release 将包含 `qqnt-desktop-<ver>-macos-{aarch64,x86_64}.tar.gz`（未签名）。
+- 修复：`--repair-index` 后 `group_msg_table` 全表可读（此前因 QQ 索引页损坏导致整表扫描报 malformed）。
+
 ## v1.0.0
 
 首个稳定版。自 v0.8.3 以来新增：

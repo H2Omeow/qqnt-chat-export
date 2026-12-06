@@ -2793,7 +2793,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qqnt-desktop"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "cbc",
@@ -2814,6 +2814,7 @@ dependencies = [
  "sha1",
  "sha2",
  "subtle",
+ "tempfile",
  "windows",
  "zip 2.6.1",
 ]

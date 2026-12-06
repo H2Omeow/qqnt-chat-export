@@ -1,6 +1,6 @@
 [package]
 name = "qqnt-desktop"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Cross-platform GUI for reading QQNT chat history (read-only, no QQ modification)"
 license = "MIT"
@@ -44,3 +44,6 @@ windows = { version = "0.58", features = [
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+[dev-dependencies]
+tempfile = "3"

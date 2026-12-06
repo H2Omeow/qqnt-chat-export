@@ -139,10 +139,12 @@ impl App {
             self.status = format!("数据目录不存在: {}", db_dir.display());
             return;
         }
-        // Disk needs depend on the real database size: snapshot copy plus the
-        // plaintext copy (the encrypted copies are deleted right after decrypt).
+        // Streaming decryption writes only the plaintext databases, so the peak
+        // usage is roughly the encrypted size plus a small safety margin.
         let total = dbmod::data_size(&db_dir);
-        let need = total.saturating_mul(2).max(256 * 1024 * 1024);
+        let need = total
+            .saturating_add(total / 10)
+            .saturating_add(256 * 1024 * 1024);
         if let Some(free) = dbmod::free_bytes(&work_dir_path(&self.work_dir)) {
             if free < need {
                 self.status = format!(
@@ -155,7 +157,7 @@ impl App {
             }
         }
         self.push_log(format!(
-            "数据目录共 {}，预计临时占用约 {}（解密后会自动删除加密副本）",
+            "数据目录共 {}，预计临时占用约 {}（流式解密，不生成额外加密副本）",
             crate::export::human_bytes(total),
             crate::export::human_bytes(need)
         ));
@@ -169,19 +171,19 @@ impl App {
                 let _ = tx.send(Evt::Log(s));
             };
             let result = (|| -> Result<(PathBuf, Vec<Chat>, [u8; 16]), String> {
-                let snap = dbmod::snapshot(&db_dir, &work, &mut log)?;
+                let settings_clear = dbmod::strip_settings(&db_dir, &work)?;
                 let key = keyfind::resolve_key(
                     if key_file.exists() {
                         Some(&key_file)
                     } else {
                         None
                     },
-                    Some(&snap.settings),
+                    Some(&settings_clear),
                     &mut log,
                 )?;
                 let _ = tx.send(Evt::Key(key));
                 let (nt_plain, gi_plain, profile_plain) =
-                    dbmod::decrypt_all(&snap, &work, &key, &mut log)?;
+                    dbmod::decrypt_direct(&db_dir, &work, &key, &mut log)?;
                 let chats = dbmod::load_chats(&nt_plain, &gi_plain, &profile_plain)?;
                 Ok((nt_plain, chats, key))
             })();

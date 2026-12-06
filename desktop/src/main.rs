@@ -87,7 +87,10 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("qqnt-export"));
 
     let total = dbmod::data_size(&db_dir);
-    let need = total.saturating_mul(2).max(256 * 1024 * 1024);
+    // Streaming decryption only needs room for the decrypted databases.
+    let need = total
+        .saturating_add(total / 10)
+        .saturating_add(256 * 1024 * 1024);
     if let Some(free) = dbmod::free_bytes(&work) {
         if free < need {
             return Err(format!(
@@ -104,9 +107,10 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let snap = dbmod::snapshot(&db_dir, &work, &mut log)?;
-    let key = keyfind::resolve_key(key_file.as_deref(), Some(&snap.settings), &mut log)?;
-    let (nt_plain, gi_plain, profile_plain) = dbmod::decrypt_all(&snap, &work, &key, &mut log)?;
+    let settings_clear = dbmod::strip_settings(&db_dir, &work)?;
+    let key = keyfind::resolve_key(key_file.as_deref(), Some(&settings_clear), &mut log)?;
+    let (nt_plain, gi_plain, profile_plain) =
+        dbmod::decrypt_direct(&db_dir, &work, &key, &mut log)?;
     let chats = dbmod::load_chats(&nt_plain, &gi_plain, &profile_plain)?;
 
     if args

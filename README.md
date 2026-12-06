@@ -24,7 +24,7 @@
 - Linux（x86_64 / aarch64）或 Windows 10/11（x86_64 / arm64），已安装 QQ NT 并**正在运行、已登录**（密钥只存在内存里）。
 - Python 版：Python 3.8+、`gcc`、`make`、OpenSSL 开发头文件（`libssl-dev`）、`git`。
 - Rust 版：`cargo`（Windows 用 MSVC 工具链）。
-- 磁盘：按你的数据库实际大小估算——临时峰值约为数据库总大小的 2 倍（快照 + 明文副本），解密后加密副本会自动删除；GUI 里有「清理临时文件」按钮，准备数据前会按实际大小检查剩余空间。
+- 磁盘：按你的数据库实际大小估算——Rust 版采用流式解密（直接读加密库、边读边重放 WAL、只写明文副本），临时峰值约等于数据库总大小（例如 2 GB 的 `nt_msg.db` 峰值约 2 GB），准备数据前会按实际大小检查剩余空间；GUI 里有「清理临时文件」按钮。
 
 ## 快速开始（Python 版）
 
@@ -53,7 +53,7 @@ QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 `desktop/` 是独立的 Rust + `egui` 程序，同样的流程纯原生实现——不需要 Python、不需要系统 SQLCipher、不调用外部 `sqlite3`：
 
 - 纯 Rust 的 SQLCipher 页解密（AES-256-CBC + HMAC-SHA1 + PBKDF2-HMAC-SHA512）；
-- 冻结快照（`SIGSTOP` / `SuspendThread`）+ WAL 重放；
+- 暂停 QQ（`SIGSTOP` / `SuspendThread`）读取一致数据，并在解密时按 WAL 重放未落盘的提交；
 - 内存取密钥（Linux 读 `/proc/<pid>/mem`，Windows 用 `ReadProcessMemory`）；
 - **群 + 好友**会话列表、日期范围、搜索框、每日/类型/发言统计，一键导出 **TXT / JSON / HTML**；
 - **媒体导出**：图片/语音/视频/文件按 `nt_data` 里的 md5 找本地文件，复制到 `media/` 并在 HTML 里内嵌显示（找不到的只留文件名）；
@@ -82,7 +82,7 @@ cargo build --release
 
 `--since-last` 会在 `~/.config/qqnt-export/state.json` 里记录每个会话最后导出的时间戳；`--like` 只导出包含该文字的消息（加 `--regex` 按正则匹配）；`--end` 截止日期（含当天）；`--type` 只导出含指定类型段的消息（`text/image/voice/video/file/system/other`）；`--no-media` 跳过媒体复制。
 
-GUI 使用步骤：点「检测 QQ 数据目录」→「准备数据」（快照+解密+读会话列表）→ 左侧选群/好友 → 选起始日期 →「加载消息」→ 搜索/查看（点消息看右侧预览）→「导出 TXT / JSON / HTML」。
+GUI 使用步骤：点「检测 QQ 数据目录」→「准备数据」（流式解密+读会话列表）→ 左侧选群/好友 → 选起始日期 →「加载消息」→ 搜索/查看（点消息看右侧预览）→「导出 TXT / JSON / HTML」。
 
 **Windows / 多架构**：GitHub Actions 在打 tag / 发 release 时自动产出——`linux-x86_64`、`linux-aarch64`（tar.gz + .deb/AppImage）、`windows-x86_64`、`windows-aarch64`（zip，x86_64 另有 setup.exe 安装包），以及 `SHA256SUMS`；跑在 GitHub 的 arm64 runner 上原生编译。也可以自行 `cargo build --release`。程序会自动探测 `Documents\Tencent Files\...\nt_db`，也可以在界面里手动选目录。
 
@@ -184,7 +184,7 @@ python3 src/qqnt_export.py --input /tmp/dump.tsv --out-dir out --group 123456789
 它只读取你本机上已经属于你的数据，不修改 QQ、不连接腾讯服务器、不上传任何内容。仍请遵循：个人备份自用、不传播他人消息、遵守当地法律与用户协议。本项目与腾讯无任何关联。
 
 **磁盘占满了怎么办？**
-Rust 版解密成功后会自动删除加密副本；GUI 侧栏有「清理临时文件」按钮。占用随数据库大小变化：解密时峰值约为数据库的 2 倍（例如 2 GB 的 `nt_msg.db` 峰值约 4 GB，聊天记录少的数据库就小得多）。Rust 版解密成功后自动删除加密副本；准备数据前会按实际大小检查剩余空间。
+Rust 版是流式解密：直接读加密库并套用 WAL 提交帧，只写明文副本，峰值约等于数据库大小（例如 2 GB 的 `nt_msg.db` 峰值约 2 GB；缓存目录里重复使用同一份明文副本，重复准备不会重复拷贝）。GUI 侧栏有「清理临时文件」按钮，准备数据前会按实际大小检查剩余空间。
 
 ## 目录结构
 

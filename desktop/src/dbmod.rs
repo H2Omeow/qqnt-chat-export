@@ -3,17 +3,10 @@
 
 use crate::crypto;
 use crate::model::{self, Msg};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const NT_HEADER: u64 = 1024;
-
-pub struct Snapshot {
-    pub nt_msg: PathBuf, // stripped, encrypted
-    pub group_info: PathBuf,
-    pub profile: PathBuf,
-    pub settings: PathBuf,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatKind {
@@ -45,8 +38,6 @@ impl Chat {
         format!("[{}] {}（{} 条）", self.kind_tag(), self.name, self.count)
     }
 }
-
-// ---------------------------------------------------------------- path detect
 
 fn looks_like_nt_db(p: &Path) -> bool {
     p.join("nt_msg.db").exists() || p.join("group_info.db").exists()
@@ -141,8 +132,6 @@ pub fn detect_nt_db() -> Option<PathBuf> {
     candidate_dirs().into_iter().next()
 }
 
-// ---------------------------------------------------------------- snapshot
-
 /// Pause QQ processes (Linux) while copying; resumes on drop.
 struct QqPause {
     #[cfg_attr(windows, allow(dead_code))]
@@ -197,251 +186,126 @@ impl Drop for QqPause {
     }
 }
 
-fn copy_stripped(src: &Path, dst: &Path) -> Result<u64, String> {
-    let mut input = std::io::BufReader::with_capacity(
-        4 << 20,
-        std::fs::File::open(src).map_err(|e| format!("open {}: {}", src.display(), e))?,
-    );
+// ---------------------------------------------------------------- snapshot
+
+/// Strip the 1024-byte QQ header and replay committed WAL frames into `dst`.
+/// Used only for the small `settings.db` (key probing), never for nt_msg.
+pub fn strip_db(src: &Path, wal_path: &Path, dst: &Path) -> Result<u64, String> {
     let total = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
     if total <= NT_HEADER {
         return Err(format!("{} is too small", src.display()));
     }
-    let mut skip = NT_HEADER as usize;
+    let pages = (total - NT_HEADER) / crypto::PAGE as u64;
+    let (mut frames, _) = crypto::wal_pages(wal_path)?;
+    let mut input = std::io::BufReader::with_capacity(
+        1 << 20,
+        std::fs::File::open(src).map_err(|e| e.to_string())?,
+    );
+    let mut skip = [0u8; NT_HEADER as usize];
+    input.read_exact(&mut skip).map_err(|e| e.to_string())?;
     let mut out = std::io::BufWriter::with_capacity(
-        4 << 20,
+        1 << 20,
         std::fs::File::create(dst).map_err(|e| e.to_string())?,
     );
-    let mut buf = vec![0u8; 4 << 20];
-    loop {
-        let n = input.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+    let mut buf = vec![0u8; crypto::PAGE];
+    for pgno in 1..=pages as u32 {
+        input.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        match frames.remove(&pgno) {
+            Some(frame) => out.write_all(&frame).map_err(|e| e.to_string())?,
+            None => out.write_all(&buf).map_err(|e| e.to_string())?,
         }
-        let data = if skip > 0 {
-            let take = skip.min(n);
-            skip -= take;
-            &buf[take..n]
-        } else {
-            &buf[..n]
-        };
-        out.write_all(data).map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())?;
-    Ok(total - NT_HEADER)
+    Ok(pages * crypto::PAGE as u64)
 }
 
-fn checksum(data: &[u8], init: (u32, u32), big_endian: bool) -> (u32, u32) {
-    let mut s0 = init.0;
-    let mut s1 = init.1;
-    let mut off = 0usize;
-    while off + 8 <= data.len() {
-        let (x0, x1) = if big_endian {
-            (
-                u32::from_be_bytes(data[off..off + 4].try_into().unwrap()),
-                u32::from_be_bytes(data[off + 4..off + 8].try_into().unwrap()),
-            )
-        } else {
-            (
-                u32::from_le_bytes(data[off..off + 4].try_into().unwrap()),
-                u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()),
-            )
-        };
-        s0 = s0.wrapping_add(x0).wrapping_add(s1);
-        s1 = s1.wrapping_add(x1).wrapping_add(s0);
-        off += 8;
-    }
-    (s0, s1)
-}
-
-/// Apply committed WAL frames to the stripped database. Returns (applied, max_page).
-fn replay_wal(db: &Path, wal_path: &Path) -> Result<(usize, u64), String> {
-    let meta = std::fs::metadata(wal_path);
-    let Ok(meta) = meta else {
-        return Ok((0, 0));
-    };
-    if meta.len() < 32 {
-        return Ok((0, 0));
-    }
-    let mut wal = std::io::BufReader::with_capacity(
-        4 << 20,
-        std::fs::File::open(wal_path).map_err(|e| e.to_string())?,
-    );
-    let mut header = [0u8; 32];
-    wal.read_exact(&mut header).map_err(|e| e.to_string())?;
-    if header[0] != 0x37 || header[1] != 0x7f || header[2] != 0x06 {
-        return Err(format!("wal: bad magic {}", hex(&header[..4])));
-    }
-    let big_endian = header[3] == 0x83;
-    let rd_u32 = |b: &[u8], off: usize| u32::from_be_bytes(b[off..off + 4].try_into().unwrap());
-    let page_size = {
-        let v = rd_u32(&header, 8) as usize;
-        if v == 0 {
-            4096
-        } else {
-            v
-        }
-    };
-    let salt1 = rd_u32(&header, 16);
-    let salt2 = rd_u32(&header, 20);
-    let mut state = (rd_u32(&header, 24), rd_u32(&header, 28));
-
-    let mut committed: Vec<(u32, Vec<u8>)> = Vec::new();
-
-    let mut fh = [0u8; 24];
-    loop {
-        if wal.read_exact(&mut fh).is_err() {
-            break;
-        }
-        let pgno = rd_u32(&fh, 0);
-        let db_size = rd_u32(&fh, 4);
-        let fs1 = rd_u32(&fh, 8);
-        let fs2 = rd_u32(&fh, 12);
-        let fc1 = rd_u32(&fh, 16);
-        let fc2 = rd_u32(&fh, 20);
-        let mut page = vec![0u8; page_size];
-        if wal.read_exact(&mut page).is_err() {
-            break;
-        }
-        if fs1 != salt1 || fs2 != salt2 {
-            break;
-        }
-        let mut ck = checksum(&fh[..8], state, big_endian);
-        ck = checksum(&page, ck, big_endian);
-        if ck != (fc1, fc2) {
-            break;
-        }
-        state = ck;
-        if db_size != 0 {
-            committed.push((pgno, page));
-        }
-    }
-
-    let max_pg = committed.iter().map(|(p, _)| *p as u64).max().unwrap_or(0);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(db)
-        .map_err(|e| e.to_string())?;
-    let size = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-    if max_pg * page_size as u64 > size {
-        file.set_len(max_pg * page_size as u64)
-            .map_err(|e| e.to_string())?;
-    }
-    for (pgno, page) in &committed {
-        file.seek(SeekFrom::Start((*pgno as u64 - 1) * page_size as u64))
-            .map_err(|e| e.to_string())?;
-        file.write_all(page).map_err(|e| e.to_string())?;
-    }
-    file.flush().ok();
-    Ok((committed.len(), max_pg))
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect()
-}
-
-/// Take a frozen snapshot of `db_dir` into `work`, stripping headers and replaying WAL.
-pub fn snapshot(
-    db_dir: &Path,
-    work: &Path,
-    log: &mut dyn FnMut(String),
-) -> Result<Snapshot, String> {
+/// Strip `settings.db` into `work` so a key file can be verified against it.
+pub fn strip_settings(db_dir: &Path, work: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
-    let guard = QqPause::new();
-    std::thread::sleep(std::time::Duration::from_millis(120));
-
-    let names = [
-        "nt_msg.db",
-        "group_info.db",
-        "profile_info.db",
-        "settings.db",
-    ];
-    let mut outs: Vec<PathBuf> = Vec::new();
-    for name in names {
-        let src = db_dir.join(name);
-        if !src.exists() {
-            if name == "nt_msg.db" {
-                return Err(format!("missing {}", src.display()));
-            }
-            outs.push(PathBuf::new());
-            continue;
-        }
-        let dst = work.join(format!("{}.clear.db", name.trim_end_matches(".db")));
-        let bytes = copy_stripped(&src, &dst)?;
-        let (applied, max_pg) = replay_wal(
-            &dst,
-            &db_dir.join(format!("{}.db-wal", name.trim_end_matches(".db"))),
-        )?;
-        log(format!(
-            "{}: {} bytes stripped, wal applied={} max_page={}",
-            name, bytes, applied, max_pg
-        ));
-        outs.push(dst);
+    let src = db_dir.join("settings.db");
+    if !src.exists() {
+        return Err(format!("missing {}", src.display()));
     }
-    drop(guard);
-
-    Ok(Snapshot {
-        nt_msg: outs[0].clone(),
-        group_info: outs[1].clone(),
-        profile: outs[2].clone(),
-        settings: outs[3].clone(),
-    })
+    let dst = work.join("settings.clear.db");
+    strip_db(&src, &db_dir.join("settings.db-wal"), &dst)?;
+    Ok(dst)
 }
 
 // ---------------------------------------------------------------- decrypt
 
-pub fn decrypt_all(
-    snap: &Snapshot,
+/// Stream-decrypt `db_dir` into `work`, overlaying committed WAL frames on the fly.
+/// Peak disk is one decrypted database set: no stripped copies and no 2 GB snapshot.
+pub fn decrypt_direct(
+    db_dir: &Path,
     work: &Path,
     pass: &[u8],
     log: &mut dyn FnMut(String),
 ) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let nt_plain = work.join("nt_msg.plain.db");
-    let gi_plain = work.join("group_info.plain.db");
-    let profile_plain = work.join("profile_info.plain.db");
-    for (src, dst, label) in [
-        (&snap.nt_msg, &nt_plain, "nt_msg"),
-        (&snap.group_info, &gi_plain, "group_info"),
-        (&snap.profile, &profile_plain, "profile_info"),
+    std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
+    let guard = QqPause::new();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let mut outs: Vec<PathBuf> = Vec::new();
+    for (name, label) in [
+        ("nt_msg.db", "nt_msg"),
+        ("group_info.db", "group_info"),
+        ("profile_info.db", "profile_info"),
     ] {
+        let src = db_dir.join(name);
+        let wal = db_dir.join(format!("{}-wal", name));
         if !src.exists() {
+            if label == "nt_msg" {
+                return Err(format!("missing {}", src.display()));
+            }
             log(format!("skip {} (missing)", label));
+            outs.push(PathBuf::new());
             continue;
         }
-        if dst.exists() {
-            let same = std::fs::metadata(dst).map(|m| m.len()).ok()
-                == std::fs::metadata(src).map(|m| m.len()).ok();
-            if same {
+        let dst = work.join(format!("{}.plain.db", label));
+        // Reuse a plaintext copy that is at least as new as the source and WAL.
+        if let (Ok(m), Ok(md), Ok(mw)) = (
+            std::fs::metadata(&dst),
+            std::fs::metadata(&src),
+            std::fs::metadata(&wal),
+        ) {
+            let dst_newer = m.modified().ok()
+                >= md
+                    .modified()
+                    .ok()
+                    .zip(mw.modified().ok())
+                    .map(|(a, b)| a.max(b));
+            if dst_newer
+                && m.len()
+                    >= (md.len().saturating_sub(NT_HEADER) / crypto::PAGE as u64)
+                        * crypto::PAGE as u64
+            {
                 log(format!("reuse decrypted {}", label));
+                outs.push(dst);
                 continue;
             }
-            log(format!("removing incomplete {}", label));
-            let _ = std::fs::remove_file(dst);
         }
         let t0 = std::time::Instant::now();
-        let total = std::fs::metadata(src).map_err(|e| e.to_string())?.len() / crypto::PAGE as u64;
         let mut last = 0u64;
-        let (pages, bad) = crypto::decrypt_db(src, dst, pass, &mut |done, all| {
-            if done == all || done - last >= 20_000 {
+        let mut cb = |done: u64, all: u64| {
+            if done == all || done - last >= 50_000 {
                 last = done;
                 log(format!("decrypting {}: {}/{} pages", label, done, all));
             }
-        })?;
+        };
+        let (pages, bad) =
+            crypto::decrypt_db_with_wal(&src, &wal, &dst, NT_HEADER as usize, pass, &mut cb)?;
+        let bytes = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
         log(format!(
             "decrypted {} ({} pages, {} bad, {} in {:.1}s)",
             label,
             pages,
             bad,
-            crate::export::human_bytes(total * crypto::PAGE as u64),
+            crate::export::human_bytes(bytes),
             t0.elapsed().as_secs_f64()
         ));
-        // The stripped-but-still-encrypted copy is no longer needed: dropping it
-        // keeps the cache at ~half the size (2 GB per large database instead of 4).
-        if dst.exists() {
-            let _ = std::fs::remove_file(src);
-        }
+        outs.push(dst);
     }
-    Ok((nt_plain, gi_plain, profile_plain))
+    drop(guard);
+    Ok((outs[0].clone(), outs[1].clone(), outs[2].clone()))
 }
 
 // ---------------------------------------------------------------- queries

@@ -37,10 +37,10 @@ and on data that already sits on your own disk.
   and **running + logged in**, same user as this tool.
 - Python 3.8+ (standard library only), `gcc`, `make`, OpenSSL dev headers
   (`libssl-dev` / `openssl-devel`), `git`.
-- Disk usage scales with your actual database size: the peak is roughly 2×
-  the size of the databases (snapshot copy + plaintext copy); the encrypted
-  copies are deleted right after decryption and the GUI can clear the rest
-  with one click.
+- Disk usage scales with your actual database size: the Rust build decrypts in a
+  streaming pass (reads the encrypted DB, overlays committed WAL frames, writes
+  only the plaintext copy), so the peak is roughly 1× the database size; the
+  plaintext cache is reused on later runs and the GUI can clear it with one click.
 
 ## Quick start
 
@@ -73,7 +73,8 @@ QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 pipeline natively — no Python, no system SQLCipher, no external `sqlite3`:
 
 - pure-Rust SQLCipher page decryption (AES-256-CBC, HMAC-SHA1, PBKDF2-HMAC-SHA512);
-- frozen snapshot (SIGSTOP / SuspendThread) + WAL replay;
+- a short pause of QQ (SIGSTOP / SuspendThread) so the read is consistent,
+  with committed WAL frames overlaid during decryption;
 - key recovery by scanning QQ process memory (Linux `/proc`, Windows `ReadProcessMemory`);
 - group **and friend (C2C)** chat list, date range, search box, per-day/per-kind/
   per-sender stats, one-click **TXT / JSON / HTML** export;

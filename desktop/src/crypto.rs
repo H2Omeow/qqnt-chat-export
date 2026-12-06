@@ -156,6 +156,173 @@ pub fn decrypt_db(
     Ok((pages, bad))
 }
 
+/// Parse a WAL file and return the frames of committed transactions plus the
+/// database size recorded by the last commit (0 = unknown).
+pub fn wal_pages(
+    wal_path: &Path,
+) -> Result<(std::collections::HashMap<u32, Vec<u8>>, u32), String> {
+    let Ok(meta) = std::fs::metadata(wal_path) else {
+        return Ok((std::collections::HashMap::new(), 0));
+    };
+    if meta.len() < 32 {
+        return Ok((std::collections::HashMap::new(), 0));
+    }
+    let mut wal = std::io::BufReader::with_capacity(
+        1 << 20,
+        std::fs::File::open(wal_path).map_err(|e| e.to_string())?,
+    );
+    let mut header = [0u8; 32];
+    wal.read_exact(&mut header).map_err(|e| e.to_string())?;
+    if header[0] != 0x37 || header[1] != 0x7f || header[2] != 0x06 {
+        return Err("wal: bad magic".into());
+    }
+    let big_endian = header[3] == 0x83;
+    let rd = |b: &[u8], off: usize| u32::from_be_bytes(b[off..off + 4].try_into().unwrap());
+    let page_size = {
+        let v = rd(&header, 8) as usize;
+        if v == 0 {
+            PAGE
+        } else {
+            v
+        }
+    };
+    let salt1 = rd(&header, 16);
+    let salt2 = rd(&header, 20);
+    let mut state = (rd(&header, 24), rd(&header, 28));
+    let mut frames = std::collections::HashMap::new();
+    let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut db_size = 0u32;
+    loop {
+        let mut fh = [0u8; 24];
+        if wal.read_exact(&mut fh).is_err() {
+            break;
+        }
+        let pgno = rd(&fh, 0);
+        let dbsz = rd(&fh, 4);
+        let fs1 = rd(&fh, 8);
+        let fs2 = rd(&fh, 12);
+        let fc1 = rd(&fh, 16);
+        let fc2 = rd(&fh, 20);
+        let mut page = vec![0u8; page_size];
+        if wal.read_exact(&mut page).is_err() {
+            break;
+        }
+        if fs1 != salt1 || fs2 != salt2 {
+            break;
+        }
+        let mut ck = wal_checksum(&fh[..8], state, big_endian);
+        ck = wal_checksum(&page, ck, big_endian);
+        if ck != (fc1, fc2) {
+            break;
+        }
+        state = ck;
+        pending.push((pgno, page));
+        if dbsz != 0 {
+            for (p, pd) in pending.drain(..) {
+                frames.insert(p, pd);
+            }
+            db_size = dbsz;
+        }
+    }
+    Ok((frames, db_size))
+}
+
+fn wal_checksum(data: &[u8], state: (u32, u32), big_endian: bool) -> (u32, u32) {
+    let mut s0 = state.0;
+    let mut s1 = state.1;
+    let read = |b: &[u8]| {
+        if big_endian {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+    for chunk in data.as_chunks::<8>().0 {
+        let x0 = read(&chunk[..4]);
+        let x1 = read(&chunk[4..]);
+        s0 = s0.wrapping_add(x0).wrapping_add(s1);
+        s1 = s1.wrapping_add(x1).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+/// Decrypt a live (still encrypted) database, overlaying committed WAL frames
+/// while streaming, so no stripped copy nor extra 2 GB snapshot is written.
+pub fn decrypt_db_with_wal(
+    src: &Path,
+    wal_path: &Path,
+    dst: &Path,
+    header_len: usize,
+    pass: &[u8],
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(u64, u64), String> {
+    let (mut frames, db_size) = wal_pages(wal_path)?;
+    let file_len = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
+    if file_len < (header_len as u64 + PAGE as u64) {
+        return Err(format!("{} is too small to be a database", src.display()));
+    }
+    let mut total = (file_len - header_len as u64) / PAGE as u64;
+    if db_size > 0 {
+        total = db_size as u64;
+    }
+    // Salt lives at the start of the ciphertext, after QQ's 1024-byte header.
+    let mut salt = [0u8; 16];
+    {
+        let mut f = std::fs::File::open(src).map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(header_len as u64))
+            .map_err(|e| e.to_string())?;
+        f.read_exact(&mut salt).map_err(|e| e.to_string())?;
+    }
+    let keys = derive_keys(pass, &salt);
+
+    let mut input = std::io::BufReader::with_capacity(
+        8 << 20,
+        std::fs::File::open(src).map_err(|e| e.to_string())?,
+    );
+    let mut skip = vec![0u8; header_len];
+    input.read_exact(&mut skip).map_err(|e| e.to_string())?;
+    let out_file = std::fs::File::create(dst).map_err(|e| e.to_string())?;
+    let mut out = std::io::BufWriter::with_capacity(8 << 20, out_file);
+    let mut buf = vec![0u8; PAGE];
+    let zeros = vec![0u8; PAGE];
+    let mut bad = 0u64;
+
+    for pgno in 1..=total as u32 {
+        let in_file = header_len as u64 + (pgno as u64) * PAGE as u64 <= file_len;
+        if in_file {
+            input.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        }
+        let frame = frames.remove(&pgno);
+        let page: &[u8] = match &frame {
+            Some(f) => f,
+            None if in_file => &buf,
+            None => &zeros,
+        };
+        if page.iter().all(|&b| b == 0) {
+            out.write_all(&zeros).map_err(|e| e.to_string())?;
+        } else {
+            match decrypt_page(page, pgno, &keys) {
+                Ok(plain) => out.write_all(&plain).map_err(|e| e.to_string())?,
+                Err(e) => {
+                    bad += 1;
+                    if bad <= 5 {
+                        eprintln!("warning: page {}: {} (kept as zeros)", pgno, e);
+                    }
+                    out.write_all(&zeros).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        if pgno % 2048 == 0 || pgno as u64 == total {
+            progress(pgno as u64, total);
+        }
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    if bad == total {
+        return Err("all pages failed to decrypt (wrong key?)".into());
+    }
+    Ok((total, bad))
+}
+
 /// Re-encrypt is not needed; but keep a helper to test one page round-trip in tests.
 #[allow(dead_code)]
 pub fn read_page(path: &Path, pgno: u64) -> Result<Vec<u8>, String> {

@@ -3,6 +3,13 @@
 本项目遵循语义化版本。发布在 [Releases](https://github.com/H2Omeow/qqnt-chat-export/releases)，
 每个标签都会在 4 种原生 runner（Linux/Windows × x86_64/aarch64）上重新构建并附带 SHA256SUMS。
 
+## v0.7.2 — 2026-12-06
+
+- 修复 release 二进制兼容性：`ubuntu-latest` 已升级到 glibc 2.43，导致 v0.7.0/v0.7.1 的
+  Linux x86_64 二进制在 Debian 12/13、Ubuntu 22.04/24.04 上报 `GLIBC_2.43 not found`。
+  现在 x86_64 构建固定使用 `ubuntu-22.04`（glibc 2.35），AppImage/deb 同步。
+- README 标注预编译二进制的 glibc 要求；其他发行版可从源码构建。
+
 ## v0.7.1 — 2026-12-06
 
 - 「检测 QQ 数据目录」按钮改为循环切换多个候选账号目录（多开/多账号时会记录「候选目录 i/n」）。

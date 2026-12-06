@@ -226,6 +226,148 @@ document.querySelectorAll('.day').forEach(el=>{let n=el.nextElementSibling;let a
     std::fs::write(path, s).map_err(|e| e.to_string())
 }
 
+/// CSV export: one row per message, UTF-8 with a BOM so Excel detects it.
+pub fn write_csv(messages: &[Msg], path: &Path) -> Result<(), String> {
+    fn esc(s: &str) -> String {
+        if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    }
+    let mut out =
+        String::from("\u{feff}日期,时间,时间戳,方向,发送者,QQ,UID,序号,回复序号,类型,文本\n");
+    for m in messages {
+        let kinds: Vec<&str> = m.parts.iter().map(|p| p.kind.as_str()).collect();
+        out.push_str(&esc(&m.day()));
+        out.push(',');
+        out.push_str(&m.time());
+        out.push(',');
+        out.push_str(&m.ts.to_string());
+        out.push(',');
+        out.push_str(&m.dir.to_string());
+        out.push(',');
+        out.push_str(&esc(&m.sender_label()));
+        out.push(',');
+        out.push_str(&esc(&m.qq));
+        out.push(',');
+        out.push_str(&esc(&m.uid));
+        out.push(',');
+        out.push_str(&m.seq.to_string());
+        out.push(',');
+        out.push_str(&m.reply_seq.to_string());
+        out.push(',');
+        out.push_str(&esc(&kinds.join("|")));
+        out.push(',');
+        out.push_str(&esc(&m.display_text()));
+        out.push('\n');
+    }
+    std::fs::write(path, out).map_err(|e| e.to_string())
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+        }
+        *slot = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn put16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Pack `<out>/media/*` into a store-only zip (no external crates).
+pub fn zip_media(out_dir: &Path, zip_path: &Path) -> Result<usize, String> {
+    let media = out_dir.join("media");
+    if !media.is_dir() {
+        return Ok(0);
+    }
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&media)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let mut data: Vec<u8> = Vec::new();
+    let mut central: Vec<(String, u32, u32, u32)> = Vec::new();
+    for f in &files {
+        let Some(name) = f.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let bytes = std::fs::read(f).map_err(|e| e.to_string())?;
+        let crc = crc32(&bytes);
+        let offset = data.len() as u32;
+        let fname = format!("media/{name}");
+        put32(&mut data, 0x0403_4B50);
+        put16(&mut data, 20);
+        put16(&mut data, 0x0800);
+        put16(&mut data, 0);
+        put16(&mut data, 0);
+        put16(&mut data, 0);
+        put32(&mut data, crc);
+        put32(&mut data, bytes.len() as u32);
+        put32(&mut data, bytes.len() as u32);
+        put16(&mut data, fname.len() as u16);
+        put16(&mut data, 0);
+        data.extend_from_slice(fname.as_bytes());
+        data.extend_from_slice(&bytes);
+        central.push((fname, crc, bytes.len() as u32, offset));
+    }
+    let cd_start = data.len() as u32;
+    for (name, crc, size, offset) in &central {
+        put32(&mut data, 0x0201_4B50);
+        put16(&mut data, 20);
+        put16(&mut data, 20);
+        put16(&mut data, 0x0800);
+        put16(&mut data, 0);
+        put16(&mut data, 0);
+        put16(&mut data, 0);
+        put32(&mut data, *crc);
+        put32(&mut data, *size);
+        put32(&mut data, *size);
+        put16(&mut data, name.len() as u16);
+        put16(&mut data, 0);
+        put16(&mut data, 0);
+        put16(&mut data, 0);
+        put16(&mut data, 0);
+        put32(&mut data, 0);
+        put32(&mut data, *offset);
+        data.extend_from_slice(name.as_bytes());
+    }
+    let cd_size = data.len() as u32 - cd_start;
+    put32(&mut data, 0x0605_4B50);
+    put16(&mut data, 0);
+    put16(&mut data, 0);
+    put16(&mut data, central.len() as u16);
+    put16(&mut data, central.len() as u16);
+    put32(&mut data, cd_size);
+    put32(&mut data, cd_start);
+    put16(&mut data, 0);
+    std::fs::write(zip_path, data).map_err(|e| e.to_string())?;
+    Ok(central.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +460,37 @@ mod tests {
         assert!(html.contains("media/cat.jpg"));
         assert!(html.contains(&day));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_escapes_and_zip_packs() {
+        let msgs = vec![msg(
+            1_797_000_000,
+            0,
+            "a,b",
+            vec![text("text", "line1\nline2")],
+        )];
+        let dir = std::env::temp_dir().join(format!("qqnt-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        std::fs::write(dir.join("media/aa.jpg"), b"abc").unwrap();
+        std::fs::write(dir.join("media/bb.mp4"), b"video").unwrap();
+
+        let csv = dir.join("m.csv");
+        write_csv(&msgs, &csv).unwrap();
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert!(text.starts_with('\u{feff}'));
+        assert!(text.contains("\"a,b\""), "{text}");
+        assert!(text.contains("\"line1\nline2\""), "{text}");
+
+        let zip = dir.join("m.media.zip");
+        let n = zip_media(&dir, &zip).unwrap();
+        assert_eq!(n, 2);
+        let bytes = std::fs::read(&zip).unwrap();
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        assert_eq!(&bytes[14..18], &0x3524_41C2u32.to_le_bytes()); // crc32("abc")
+        assert!(bytes.windows(4).any(|w| w == b"PK\x05\x06"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

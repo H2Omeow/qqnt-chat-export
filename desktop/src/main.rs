@@ -251,8 +251,11 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let base = out_dir.join(format!("{}-{}_{}", prefix, id, sanitize(&name)));
     export::write_txt(&msgs, &base.with_extension("txt"))?;
     export::write_json(&msgs, &base.with_extension("json"))?;
+    export::write_csv(&msgs, &base.with_extension("csv"))?;
     export::write_html(&msgs, &base.with_extension("html"), &name, &stats, id)?;
     export::write_stats(&stats, &base.with_extension("stats.json"))?;
+    let zipped = export::zip_media(&out_dir, &base.with_extension("media.zip")).unwrap_or(0);
+    log(format!("packed {} media files into media.zip", zipped));
     if let Some(last) = msgs.iter().map(|m| m.ts).max() {
         state::mark(kind_tag, id, last);
     }

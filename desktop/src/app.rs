@@ -68,6 +68,14 @@ pub struct App {
     cleanup_on_exit: bool,
     demo: bool,
     cand_pos: usize,
+    /// Row index inside `filtered` to scroll to on the next frame.
+    scroll_to_row: Option<usize>,
+    /// Message index to select after the next filter run.
+    pending_jump: Option<usize>,
+    /// Currently highlighted search match (index into `filtered`).
+    match_pos: usize,
+    /// Test hook: jump to this day once the messages are loaded.
+    auto_day: Option<String>,
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -96,6 +104,9 @@ impl App {
         let mut app = Self {
             demo,
             cand_pos: 0,
+            scroll_to_row: None,
+            pending_jump: None,
+            match_pos: 0,
             chats,
             messages,
             db_dir,
@@ -114,6 +125,7 @@ impl App {
             filtered: Vec::new(),
             search_text: Vec::new(),
             filter_dirty: true,
+            auto_day: std::env::var("QQNT_AUTO_DAY").ok(),
             stats: None,
             plain: None,
             status: "就绪：确认数据目录后点击「准备数据」".into(),
@@ -315,7 +327,7 @@ impl App {
         self.busy = true;
         self.status = format!("导出中（{} 条）…", msgs.len());
         std::thread::spawn(move || {
-            let r = (|| -> Result<(PathBuf, usize, usize), String> {
+            let r = (|| -> Result<(PathBuf, usize, usize, usize), String> {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let mut copied = 0;
                 let mut missing = 0;
@@ -331,18 +343,21 @@ impl App {
                 let base = dir.join(safe);
                 export::write_txt(&msgs, &base.with_extension("txt"))?;
                 export::write_json(&msgs, &base.with_extension("json"))?;
+                export::write_csv(&msgs, &base.with_extension("csv"))?;
                 export::write_html(&msgs, &base.with_extension("html"), &name, &stats, group)?;
                 export::write_stats(&stats, &base.with_extension("stats.json"))?;
+                let zipped =
+                    export::zip_media(&dir, &base.with_extension("media.zip")).unwrap_or(0);
                 if let Some(last) = msgs.iter().map(|m| m.ts).max() {
                     state::mark(&kind_tag, group, last);
                 }
-                Ok((dir, copied, missing))
+                Ok((dir, copied, missing, zipped))
             })();
             match r {
-                Ok((p, copied, missing)) => {
+                Ok((p, copied, missing, zipped)) => {
                     let _ = tx.send(Evt::Log(format!(
-                        "媒体：已复制 {} 个，本地缺失 {} 个（缺失的只显示文件名）",
-                        copied, missing
+                        "媒体：已复制 {} 个，本地缺失 {} 个（缺失的只显示文件名）；打包 {} 个文件到 media.zip",
+                        copied, missing, zipped
                     )));
                     let _ = tx.send(Evt::Exported(p));
                 }
@@ -666,6 +681,33 @@ impl App {
                     .to_string();
             }
         });
+        if !self.messages.is_empty() {
+            let mut days: Vec<String> = self
+                .stats
+                .as_ref()
+                .map(|s| s.days.iter().map(|(d, _)| d.clone()).collect())
+                .unwrap_or_default();
+            if days.is_empty() {
+                let mut seen = std::collections::BTreeSet::new();
+                for m in &self.messages {
+                    seen.insert(m.day());
+                }
+                days = seen.into_iter().collect();
+            }
+            let mut jump: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr(en, "跳到日期:", "jump:"));
+                for d in &days {
+                    let label = d.get(5..).unwrap_or(d.as_str()).to_string();
+                    if ui.small_button(label).clicked() {
+                        jump = Some(d.clone());
+                    }
+                }
+            });
+            if let Some(d) = jump {
+                self.jump_to_day(&d);
+            }
+        }
         ui.label(tr(en, "类型过滤:", "Types:"));
         ui.horizontal_wrapped(|ui| {
             changed |= ui
@@ -813,7 +855,14 @@ impl App {
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
+        if !self.messages.is_empty() {
+            if let Some(day) = self.auto_day.take() {
+                self.jump_to_day(&day);
+            }
+        }
         let en = self.lang_en;
+        let mut go_next = false;
+        let mut go_prev = false;
         ui.horizontal(|ui| {
             ui.label(tr(en, "搜索:", "Search:"));
             let r = ui.add(
@@ -823,13 +872,53 @@ impl App {
             );
             if r.changed() {
                 self.filter_dirty = true;
+                self.match_pos = 0;
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go_next = true;
+            }
+            if !self.search.trim().is_empty() {
+                if ui
+                    .small_button("▲")
+                    .on_hover_text(tr(en, "上一个匹配", "previous match"))
+                    .clicked()
+                {
+                    go_prev = true;
+                }
+                if ui
+                    .small_button("▼")
+                    .on_hover_text(tr(en, "下一个匹配", "next match"))
+                    .clicked()
+                {
+                    go_next = true;
+                }
+                let shown = (self.match_pos + 1).min(self.filtered.len().max(1));
+                ui.label(format!("{}/{}", shown, self.filtered.len()));
             }
             ui.label(format!("{} / {}", self.filtered.len(), self.messages.len()));
         });
         ui.separator();
         if self.filter_dirty {
             self.apply_filter();
+            if self.match_pos >= self.filtered.len() {
+                self.match_pos = 0;
+            }
+            if let Some(mi) = self.pending_jump.take() {
+                if let Some(pos) = self.filtered.iter().position(|&x| x == mi) {
+                    self.scroll_to_row = Some(pos);
+                }
+            }
         }
+        if (go_next || go_prev) && !self.filtered.is_empty() {
+            let n = self.filtered.len();
+            self.match_pos = if go_prev {
+                (self.match_pos + n - 1) % n
+            } else {
+                (self.match_pos + 1) % n
+            };
+            self.scroll_to_row = Some(self.match_pos);
+        }
+
         struct Row {
             mi: usize,
             time: String,
@@ -853,10 +942,12 @@ impl App {
                     let path = std::path::PathBuf::from(local);
                     if path.is_file() {
                         thumbs.push(path);
-                        continue;
+                    } else if let Some(md5) = &p.md5 {
+                        if let Some(path) = self.media.as_ref().and_then(|i| i.resolve(md5)) {
+                            thumbs.push(path);
+                        }
                     }
-                }
-                if let Some(md5) = &p.md5 {
+                } else if let Some(md5) = &p.md5 {
                     if let Some(path) = self.media.as_ref().and_then(|i| i.resolve(md5)) {
                         thumbs.push(path);
                     }
@@ -875,53 +966,119 @@ impl App {
                 thumbs,
             });
         }
+
+        // Prefix offsets let us render only the rows inside the viewport.
+        let mut offsets: Vec<f32> = Vec::with_capacity(rows.len() + 1);
+        let mut heights: Vec<f32> = Vec::with_capacity(rows.len());
+        let mut acc = 0.0_f32;
+        for r in &rows {
+            let h = if r.thumbs.is_empty() { 26.0 } else { 140.0 };
+            offsets.push(acc);
+            heights.push(h);
+            acc += h;
+        }
+        offsets.push(acc);
+
+        let query = self.search.trim().to_lowercase();
+        let re = self.re.clone();
+        let selected = self.selected;
+        let base = ui.visuals().text_color();
         let mut clicked = self.selected;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for row in &rows {
-                    let selected = self.selected == Some(row.mi);
-                    let r = ui.horizontal(|ui| {
-                        ui.monospace(&row.time);
-                        ui.add_space(4.0);
-                        let color = if row.mine {
-                            egui::Color32::from_rgb(120, 180, 255)
-                        } else if row.system {
-                            egui::Color32::GRAY
-                        } else {
-                            egui::Color32::from_rgb(160, 220, 160)
-                        };
-                        ui.colored_label(color, egui::RichText::new(&row.who).strong());
-                        ui.label(":");
-                        ui.label(&row.text);
-                    });
-                    if !row.thumbs.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            for path in &row.thumbs {
-                                self.thumbnail(ui, path);
-                            }
-                        });
-                    }
-                    if r.response.interact(egui::Sense::click()).clicked() {
-                        clicked = Some(row.mi);
-                    }
-                    if selected {
-                        ui.painter().rect_stroke(
-                            r.response.rect,
-                            2.0,
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(90, 130, 200)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    ui.add_space(2.0);
+
+        let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(pos) = self.scroll_to_row.take() {
+            if let Some(&y) = offsets.get(pos) {
+                scroll_area = scroll_area.vertical_scroll_offset(y);
+            }
+            ui.ctx().request_repaint();
+        }
+        let textures = &mut self.textures;
+        scroll_area.show_viewport(ui, |ui, viewport| {
+            ui.set_height(offsets[rows.len()]);
+            let origin = ui.min_rect().min;
+            let width = ui.available_width();
+            let mut lo = 0usize;
+            let mut hi = rows.len();
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if offsets[mid] + heights[mid] <= viewport.top() {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
                 }
-            });
+            }
+            let mut idx = lo;
+            while idx < rows.len() && offsets[idx] < viewport.bottom() {
+                let row = &rows[idx];
+                let rect = egui::Rect::from_min_size(
+                    origin + egui::vec2(0.0, offsets[idx]),
+                    egui::vec2(width, heights[idx]),
+                );
+                let resp = ui.interact(rect, ui.id().with(("row", idx)), egui::Sense::click());
+                if resp.clicked() {
+                    clicked = Some(row.mi);
+                }
+                let is_sel = selected == Some(row.mi);
+                if is_sel || resp.hovered() {
+                    let alpha = if is_sel { 56 } else { 26 };
+                    ui.painter().rect_filled(
+                        rect,
+                        2.0,
+                        egui::Color32::from_rgba_unmultiplied(80, 120, 170, alpha),
+                    );
+                }
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(rect.shrink2(egui::vec2(4.0, 2.0)))
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.monospace(&row.time);
+                            ui.add_space(4.0);
+                            let color = if row.mine {
+                                egui::Color32::from_rgb(120, 180, 255)
+                            } else if row.system {
+                                egui::Color32::GRAY
+                            } else {
+                                egui::Color32::from_rgb(160, 220, 160)
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&row.who).strong().color(color),
+                                )
+                                .truncate(),
+                            );
+                            ui.label(":");
+                            ui.add(
+                                egui::Label::new(highlight_job(&row.text, &query, &re, base))
+                                    .truncate()
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                            );
+                        });
+                        if !row.thumbs.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for path in &row.thumbs {
+                                    draw_thumbnail(ui, textures, path);
+                                }
+                            });
+                        }
+                    },
+                );
+                idx += 1;
+            }
+        });
         self.selected = clicked;
     }
+}
 
-    /// Draw a small lazily-loaded thumbnail for `path`.
-    fn thumbnail(&mut self, ui: &mut egui::Ui, path: &std::path::Path) {
-        if let Some(tex) = self.textures.get(path) {
+/// Draw a small lazily-loaded thumbnail for `path`.
+fn draw_thumbnail(
+    ui: &mut egui::Ui,
+    textures: &mut HashMap<PathBuf, egui::TextureHandle>,
+    path: &std::path::Path,
+) {
+    {
+        if let Some(tex) = textures.get(path) {
             let s = tex.size_vec2();
             let scale = (110.0 / s.y).min(1.0);
             ui.add(egui::Image::new((tex.id(), s * scale)));
@@ -945,8 +1102,208 @@ impl App {
         let s = tex.size_vec2();
         let scale = (110.0 / s.y).min(1.0);
         ui.add(egui::Image::new((tex.id(), s * scale)));
-        self.textures.insert(path.to_path_buf(), tex);
+        textures.insert(path.to_path_buf(), tex);
     }
+}
+
+/// Select a message and scroll it into view (clearing filters if needed).
+impl App {
+    fn jump_to_msg(&mut self, mi: usize) {
+        self.selected = Some(mi);
+        if let Some(pos) = self.filtered.iter().position(|&x| x == mi) {
+            self.scroll_to_row = Some(pos);
+        } else {
+            self.search.clear();
+            self.filter_dirty = true;
+            self.pending_jump = Some(mi);
+        }
+    }
+
+    /// Jump to the first message of `day` (`YYYY-MM-DD`).
+    fn jump_to_day(&mut self, day: &str) {
+        let mut found = None;
+        if let Some(msg) = self.messages.iter().position(|m| m.day() == day) {
+            found = Some(msg);
+        } else if let Some(msg) = self.messages.iter().position(|m| m.day().as_str() >= day) {
+            found = Some(msg);
+        }
+        if let Some(mi) = found {
+            self.jump_to_msg(mi);
+        }
+    }
+
+    fn open_part(&mut self, p: &Part) {
+        let mut path: Option<PathBuf> = None;
+        if let Some(rel) = &p.rel {
+            let out = PathBuf::from(self.export_dir.trim()).join(rel);
+            if out.is_file() {
+                path = Some(out);
+            }
+        }
+        if path.is_none() {
+            if let Some(local) = &p.local {
+                let local = local.strip_prefix("::NTOSFull::").unwrap_or(local);
+                let pb = PathBuf::from(local);
+                if pb.is_file() {
+                    path = Some(pb);
+                }
+            }
+        }
+        if path.is_none() {
+            if let Some(md5) = &p.md5 {
+                if let Some(pb) = self.media.as_ref().and_then(|i| i.resolve(md5)) {
+                    path = Some(pb);
+                }
+            }
+        }
+        match path {
+            Some(pb) => match open_path(&pb) {
+                Ok(()) => self.push_log(format!("已用系统程序打开 {}", pb.display())),
+                Err(e) => self.status = format!("打开失败: {e}"),
+            },
+            None => self.status = "本地未找到该文件（可能未下载）".into(),
+        }
+    }
+
+    fn reveal_part(&mut self, p: &Part) {
+        let dir = if let Some(rel) = &p.rel {
+            PathBuf::from(self.export_dir.trim()).join(rel)
+        } else if let Some(local) = &p.local {
+            let local = local.strip_prefix("::NTOSFull::").unwrap_or(local);
+            PathBuf::from(local)
+        } else if let Some(md5) = &p.md5 {
+            match self.media.as_ref().and_then(|i| i.resolve(md5)) {
+                Some(pb) => pb,
+                None => {
+                    self.status = "本地未找到该文件（可能未下载）".into();
+                    return;
+                }
+            }
+        } else {
+            self.status = "该消息没有本地文件".into();
+            return;
+        };
+        let folder = dir.parent().unwrap_or(&dir).to_path_buf();
+        match open_path(&folder) {
+            Ok(()) => self.push_log(format!("已打开目录 {}", folder.display())),
+            Err(e) => self.status = format!("打开目录失败: {e}"),
+        }
+    }
+}
+
+/// Render raw protobuf bytes for the inspector: pretty JSON when possible,
+/// otherwise a short hex dump.
+fn raw_text(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        let trimmed = s.trim();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                    return pretty;
+                }
+            }
+        }
+        if trimmed.starts_with('<') {
+            return trimmed.to_string();
+        }
+    }
+    let mut out = String::with_capacity(80 + raw.len() * 3);
+    for (i, b) in raw.iter().take(256).enumerate() {
+        if i > 0 && i % 16 == 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("{:02x} ", b));
+    }
+    if raw.len() > 256 {
+        out.push_str(&format!("\n… ({} bytes)", raw.len()));
+    }
+    out
+}
+
+/// Open a file or folder with the platform's default handler.
+fn open_path(p: &std::path::Path) -> Result<(), String> {
+    use std::process::Command;
+    #[cfg(target_os = "linux")]
+    let mut cmd = Command::new("xdg-open");
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = Command::new("cmd");
+    #[cfg(target_os = "windows")]
+    {
+        cmd.arg("/C").arg("start").arg("");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    return Err("当前平台不支持打开文件".into());
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        cmd.arg(p);
+        cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// Build a text layout with all occurrences of `q` (or the regex) highlighted.
+fn highlight_job(
+    text: &str,
+    q: &str,
+    re: &Option<regex::Regex>,
+    base: egui::Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let plain = |color: egui::Color32| egui::TextFormat {
+        color,
+        background: egui::Color32::TRANSPARENT,
+        ..Default::default()
+    };
+    let hit = egui::TextFormat {
+        color: egui::Color32::from_rgb(20, 20, 20),
+        background: egui::Color32::from_rgb(250, 210, 80),
+        ..Default::default()
+    };
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    if !q.is_empty() {
+        if let Some(re) = re {
+            for m in re.find_iter(text).take(500) {
+                ranges.push((m.start(), m.end()));
+            }
+        } else {
+            let lower = text.to_lowercase();
+            if lower.len() == text.len() {
+                let mut start = 0;
+                while start < lower.len() {
+                    match lower[start..].find(q) {
+                        Some(p) => {
+                            let a = start + p;
+                            let b = a + q.len();
+                            ranges.push((a, b));
+                            start = b;
+                            if ranges.len() >= 500 {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+    if ranges.is_empty() {
+        job.append(text, 0.0, plain(base));
+        return job;
+    }
+    let mut last = 0;
+    for (a, b) in ranges {
+        if a > last {
+            job.append(&text[last..a], 0.0, plain(base));
+        }
+        job.append(&text[a..b], 0.0, hit.clone());
+        last = b;
+    }
+    if last < text.len() {
+        job.append(&text[last..], 0.0, plain(base));
+    }
+    job
 }
 
 impl App {
@@ -954,7 +1311,7 @@ impl App {
         let en = self.lang_en;
         ui.horizontal(|ui| {
             ui.heading(tr(en, "消息详情", "Message"));
-            if ui.small_button("关闭").clicked() {
+            if ui.small_button(tr(en, "关闭", "close")).clicked() {
                 self.selected = None;
             }
         });
@@ -967,16 +1324,47 @@ impl App {
         ui.label(format!("{} {}", m.day(), m.time()));
         ui.label(egui::RichText::new(m.sender_label()).strong());
         ui.separator();
+        let mut jump_reply: Option<i64> = None;
         for p in &m.parts {
+            ui.horizontal_wrapped(|ui| {
+                if p.kind == "image" {
+                    if let Some(name) = &p.name {
+                        ui.label(egui::RichText::new(name).small().weak());
+                    }
+                } else {
+                    ui.label(&p.text);
+                }
+                if p.kind == "reply"
+                    && ui
+                        .small_button(tr(en, "跳到原消息", "jump"))
+                        .on_hover_text(tr(en, "查看被回复的那条", "show replied message"))
+                        .clicked()
+                {
+                    jump_reply = Some(m.reply_seq);
+                }
+                if p.md5.is_some() || p.local.is_some() || p.rel.is_some() {
+                    if ui.small_button(tr(en, "打开", "open")).clicked() {
+                        self.open_part(p);
+                    }
+                    if ui.small_button(tr(en, "目录", "folder")).clicked() {
+                        self.reveal_part(p);
+                    }
+                }
+            });
             if p.kind == "image" {
                 if let Some(md5) = &p.md5 {
                     self.show_image(ui, md5);
                 }
-                if let Some(name) = &p.name {
-                    ui.label(egui::RichText::new(name).small().weak());
-                }
-            } else {
-                ui.label(&p.text);
+            } else if p.kind == "voice" || p.kind == "video" || p.kind == "file" {
+                ui.label(
+                    egui::RichText::new(tr(
+                        en,
+                        "用系统播放器/程序打开上面的「打开」",
+                        "use \"open\" above to play with the system app",
+                    ))
+                    .small()
+                    .weak(),
+                );
             }
             if let Some(rel) = &p.rel {
                 ui.label(
@@ -984,6 +1372,27 @@ impl App {
                         .small()
                         .weak(),
                 );
+            }
+            if let Some(raw) = &p.raw {
+                let text = raw_text(raw);
+                egui::CollapsingHeader::new(tr(en, "原始数据", "raw data"))
+                    .id_salt(("raw", m.ts, p.kind.as_str()))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text.as_str())
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(6),
+                        );
+                    });
+            }
+            ui.add_space(2.0);
+        }
+        if let Some(seq) = jump_reply {
+            if let Some(pos) = self.messages.iter().position(|x| x.seq == seq) {
+                self.jump_to_msg(pos);
+            } else {
+                self.status = format!("未找到被回复的消息（序号 {}）", seq);
             }
         }
     }

@@ -21,6 +21,9 @@ pub struct Part {
     /// Relative path under the export directory once the file has been copied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rel: Option<String>,
+    /// Raw protobuf segment bytes, kept for the "raw data" viewer.
+    #[serde(skip)]
+    pub raw: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -288,6 +291,7 @@ pub fn decode_content(blob: &[u8]) -> Part {
             .and_then(wire::as_text)
             .filter(|s| s.starts_with("::NTOSFull::"));
     }
+    p.raw = Some(blob.to_vec());
     p
 }
 

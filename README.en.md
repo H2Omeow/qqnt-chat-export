@@ -49,6 +49,9 @@ and on data that already sits on your own disk.
   streaming pass (reads the encrypted DB, overlays committed WAL frames, writes
   only the plaintext copy), so the peak is roughly 1× the database size; the
   plaintext cache is reused on later runs and the GUI can clear it with one click.
+- The prebuilt Linux x86_64 binaries require glibc >= 2.35 (Ubuntu 22.04+ /
+  Debian 12+); ARM64 builds require glibc >= 2.39. On other distributions build
+  from source with `cargo build --release`.
 
 ## Quick start
 

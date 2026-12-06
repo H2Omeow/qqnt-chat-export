@@ -30,6 +30,7 @@
 - Linux（x86_64 / aarch64）或 Windows 10/11（x86_64 / arm64），已安装 QQ NT 并**正在运行、已登录**（密钥只存在内存里）。
 - Python 版：Python 3.8+、`gcc`、`make`、OpenSSL 开发头文件（`libssl-dev`）、`git`。
 - Rust 版：`cargo`（Windows 用 MSVC 工具链）。
+- 官方 Linux x86_64 预编译二进制要求 glibc ≥ 2.35（Ubuntu 22.04+ / Debian 12+）；ARM64 为 glibc ≥ 2.39。其他发行版请自行 `cargo build --release`。
 - 磁盘：按你的数据库实际大小估算——Rust 版采用流式解密（直接读加密库、边读边重放 WAL、只写明文副本），临时峰值约等于数据库总大小（例如 2 GB 的 `nt_msg.db` 峰值约 2 GB），准备数据前会按实际大小检查剩余空间；GUI 里有「清理临时文件」按钮。
 
 ## 快速开始（Python 版）

@@ -14,7 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # 22.04 keeps the x86_64 release binary at glibc 2.35 (Ubuntu 22.04+,
+          # Debian 12+). ubuntu-latest moved to a much newer glibc in 2026.
+          - os: ubuntu-22.04
             name: linux-x86_64
             bin: qqnt-desktop
           - os: windows-latest
@@ -82,7 +84,7 @@ jobs:
 
   package-linux:
     name: package-linux-x86_64
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 

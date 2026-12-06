@@ -64,6 +64,7 @@ pub struct App {
     lang_en: bool,
     cleanup_on_exit: bool,
     demo: bool,
+    cand_pos: usize,
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -91,6 +92,7 @@ impl App {
         };
         let mut app = Self {
             demo,
+            cand_pos: 0,
             chats,
             messages,
             db_dir,
@@ -527,10 +529,18 @@ impl App {
                 .clicked()
             {
                 let cands = dbmod::candidate_dirs();
-                if let Some(first) = cands.first() {
-                    self.db_dir = first.display().to_string();
+                if !cands.is_empty() {
+                    self.cand_pos = (self.cand_pos + 1) % cands.len();
+                    self.db_dir = cands[self.cand_pos].display().to_string();
+                    self.push_log(format!(
+                        "候选目录 {}/{}: {}",
+                        self.cand_pos + 1,
+                        cands.len(),
+                        self.db_dir
+                    ));
+                } else {
+                    self.push_log("没有找到 QQ 数据目录".into());
                 }
-                self.push_log(format!("候选目录: {:?}", cands));
             }
             ui.label(tr(en, "数据目录:", "DB dir:"));
             ui.add(egui::TextEdit::singleline(&mut self.db_dir).desired_width(
@@ -1352,6 +1362,21 @@ fn make_demo_image() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::parse_day_start;
+    use chrono::TimeZone;
+
+    #[test]
+    fn parse_day_start_uses_local_midnight() {
+        let ts = parse_day_start("2026-12-03").unwrap();
+        let dt = chrono::Local.timestamp_opt(ts, 0).unwrap();
+        assert_eq!(
+            dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+            "2026-12-03 00:00:00"
+        );
+        assert!(parse_day_start("").is_none());
+        assert!(parse_day_start("2026-13-01").is_none());
+    }
+
     #[test]
     fn ttc_extraction_keeps_sfnt_version() {
         let path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";

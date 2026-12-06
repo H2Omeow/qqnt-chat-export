@@ -3,6 +3,12 @@
 本项目遵循语义化版本。发布在 [Releases](https://github.com/H2Omeow/qqnt-chat-export/releases)，
 每个标签都会在 4 种原生 runner（Linux/Windows × x86_64/aarch64）上重新构建并附带 SHA256SUMS。
 
+## v0.7.1 — 2026-12-06
+
+- 「检测 QQ 数据目录」按钮改为循环切换多个候选账号目录（多开/多账号时会记录「候选目录 i/n」）。
+- 导出器集成测试：TXT/JSON/HTML/stats 的往返校验（HTML 转义、媒体路径、日分段）与日期解析测试，测试总数 15。
+- 新增 [docs/SECURITY.md](docs/SECURITY.md)：说明读取/不读取什么、密钥与明文文件的安全边界。
+
 ## v0.7.0 — 2026-12-06
 
 - 新增 GUI **演示模式**（`QQNT_DEMO=1`）：合成会话与消息，无需任何真实数据库即可预览界面，也用于文档截图。

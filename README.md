@@ -1,6 +1,6 @@
 # QQNT 聊天记录导出（Linux / Windows · 只读）
 
-[English](README.en.md) · [更新日志](CHANGELOG.md)
+[English](README.en.md) · [更新日志](CHANGELOG.md) · [隐私与安全](docs/SECURITY.md)
 
 把自己电脑上 QQ NT 版（Linux QQ / Windows QQ）的聊天记录导出成 **TXT / JSON / HTML**——不需要重新登录、不修改 QQ 客户端、不实现任何 QQ 协议。工具只做一件事：在 QQ 运行时读取它自己写在本机的数据库文件，从进程内存里取出数据库密钥，解密后导出。
 

@@ -225,3 +225,106 @@ document.querySelectorAll('.day').forEach(el=>{let n=el.nextElementSibling;let a
     s.push_str("</script></body></html>");
     std::fs::write(path, s).map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(ts: i64, dir: i32, who: &str, parts: Vec<Part>) -> Msg {
+        Msg {
+            ts,
+            dir,
+            uid: String::new(),
+            qq: String::new(),
+            card: who.into(),
+            nick: String::new(),
+            seq: 0,
+            reply_seq: 0,
+            parts,
+        }
+    }
+
+    fn text(kind: &str, s: &str) -> Part {
+        Part {
+            kind: kind.into(),
+            text: s.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn txt_json_html_export() {
+        let dir = std::env::temp_dir().join(format!("qqnt-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut img = text("image", "cat.jpg");
+        img.rel = Some("media/cat.jpg".into());
+        img.name = Some("cat.jpg".into());
+        let msgs = vec![
+            msg(
+                1_797_000_000,
+                0,
+                "小明",
+                vec![text("text", "第一行 <script>alert(1)</script>")],
+            ),
+            msg(1_797_003_600, 1, "我", vec![text("text", "晚安"), img]),
+            msg(
+                1_797_003_660,
+                3,
+                "系统",
+                vec![text("system", "撤回了一条消息")],
+            ),
+        ];
+        let day = msgs[0].day();
+        assert!(!day.is_empty());
+        let stats = Stats::from(&msgs);
+
+        let txt_path = dir.join("m.txt");
+        write_txt(&msgs, &txt_path).unwrap();
+        let txt = std::fs::read_to_string(&txt_path).unwrap();
+        assert!(
+            txt.trim_start().starts_with(&format!("=== {day} ===")),
+            "{txt}"
+        );
+        assert!(txt.contains("小明: 第一行"));
+        assert!(txt.contains("[媒体: media/cat.jpg]"), "{txt}");
+
+        let json_path = dir.join("m.json");
+        write_json(&msgs, &json_path).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["card"], "小明");
+        assert_eq!(
+            arr[0]["parts"][0]["text"],
+            "第一行 <script>alert(1)</script>"
+        );
+
+        let stats_path = dir.join("stats.json");
+        write_stats(&stats, &stats_path).unwrap();
+        let sv: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+        assert_eq!(sv["total"], 3);
+        assert_eq!(sv["senders"], 3);
+
+        let html_path = dir.join("m.html");
+        write_html(&msgs, &html_path, "测试 & 导出", &stats, 42).unwrap();
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("测试 &amp; 导出"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("media/cat.jpg"));
+        assert!(html.contains(&day));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn human_bytes_formats() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1536), "1.5 KB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+}

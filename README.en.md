@@ -1,6 +1,6 @@
 # QQNT Chat Export (Linux / Windows · read-only)
 
-[中文说明](README.md) · [Changelog](CHANGELOG.md)
+[中文说明](README.md) · [Changelog](CHANGELOG.md) · [Security notes](docs/SECURITY.md)
 
 Export your own QQ NT (Linux QQ or Windows QQ) chat history to **TXT / JSON / HTML** without
 logging in again, without modifying the QQ client, and without implementing any

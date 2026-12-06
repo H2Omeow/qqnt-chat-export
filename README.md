@@ -37,7 +37,7 @@
 ## Windows / macOS
 
 - **Windows 10/11**：下载 `qqnt-desktop-<ver>-windows-x86_64.zip` 解压即用，或 `...-setup.exe` 安装；首次运行 SmartScreen 可能提示，选择「更多信息 → 仍要运行」。本项目不做代码签名。
-- **macOS**：自 v1.0.1 起提供 `qqnt-desktop-<ver>-macos-aarch64.tar.gz`（Apple Silicon）与 `macos-x86_64.tar.gz`（Intel），均未签名；若 Gatekeeper 拦截可 `xattr -dr com.apple.quarantine qqnt-desktop`，或源码构建。
+- **macOS**：暂无预编译包（CI 的 macOS runner 在当前账号下无法启动）；`cd desktop && cargo build --release` 自行构建，若 Gatekeeper 拦截可 `xattr -dr com.apple.quarantine qqnt-desktop`。
 
 ## 已知限制
 

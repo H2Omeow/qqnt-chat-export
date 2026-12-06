@@ -45,7 +45,9 @@ CLI:\n  qqnt-desktop --cli [--db-dir DIR] [--key-file FILE]\n\
       [--group ID | --friend CONV | --chat ID] [--start YYYY-MM-DD]\n\
       [--out DIR] [--work DIR] [--list-chats]\n\
       [--since-last] [--like TEXT] [--regex] [--no-media]\n\
-      [--end YYYY-MM-DD] [--type text|image|voice|video|file|system|other]\n\n\
+      [--end YYYY-MM-DD] [--type text|image|voice|video|file|system|other]\n\
+Root helper:\n  sudo qqnt-desktop --cli --extract-key [--db-dir DIR] [--key-out FILE]\n\
+      [--owner UID:GID]\n\n\
 Notes:\n\
   * --db-dir defaults to auto-detected QQNT nt_db directory.\n\
   * The key is read from --key-file, ~/.qqnt-key, or extracted from QQ memory.\n\
@@ -59,8 +61,53 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.get(pos + 1).cloned()
 }
 
+/// Root helper: extract the SQLCipher key from QQ memory and save it to a file.
+/// Designed to be launched through pkexec/sudo, which is why it can also chown
+/// the result back to the requesting user (`--owner UID:GID`).
+fn run_extract_key(args: &[String], log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let db_dir = match arg_value(args, "--db-dir") {
+        Some(p) => PathBuf::from(p),
+        None => dbmod::detect_nt_db()
+            .ok_or("could not auto-detect the QQNT nt_db directory; pass --db-dir")?,
+    };
+    let work = arg_value(args, "--work")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("qqnt-extract-key"));
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    log(format!("database dir: {}", db_dir.display()));
+    let settings = dbmod::strip_settings(&db_dir, &work)?;
+    let key = keyfind::extract_key(&settings, log)?;
+    let out = arg_value(args, "--key-out")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".qqnt-key")))
+        .ok_or("cannot determine output path; pass --key-out")?;
+    keyfind::write_key_file(&out, &key)?;
+    if let Some(owner) = arg_value(args, "--owner") {
+        let parts: Vec<&str> = owner.split(':').collect();
+        if parts.len() == 2 {
+            let (Ok(uid), Ok(gid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) else {
+                return Err(format!("bad --owner value {owner}"));
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::chown;
+                chown(&out, Some(uid), Some(gid))
+                    .map_err(|e| format!("chown {}: {e}", out.display()))?;
+            }
+            #[cfg(not(unix))]
+            let _ = (uid, gid);
+        }
+    }
+    println!("key saved to {}", out.display());
+    Ok(())
+}
+
 fn run_cli(args: &[String]) -> Result<(), String> {
     let mut log = |s: String| println!("[qqnt] {}", s);
+
+    if args.iter().any(|a| a == "--extract-key") {
+        return run_extract_key(args, &mut log);
+    }
 
     if let Some(settings) = arg_value(args, "--probe") {
         return run_probe(

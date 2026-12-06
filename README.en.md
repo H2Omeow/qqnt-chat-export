@@ -239,6 +239,16 @@ If it reports 0 candidates, `kernel.yama.ptrace_scope=1` (Ubuntu default) is pro
 `/proc/<pid>/mem`; run `sudo sysctl -w kernel.yama.ptrace_scope=0` and retry. Once extracted, reuse
 `~/.qqnt-key` or pass `--key-file`.
 
+Without changing system settings you can elevate just the memory read:
+
+```bash
+sudo ./qqnt-desktop --cli --extract-key            # write ~/.qqnt-key
+sudo ./qqnt-desktop --cli --extract-key --owner $(id -u):$(id -g)   # chown back to you
+```
+
+The GUI button “Read memory as root” asks for authorization via pkexec/sudo instead.
+
+
 
 
 **Does QQ need to be running?**

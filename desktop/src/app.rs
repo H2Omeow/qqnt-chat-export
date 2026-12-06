@@ -296,6 +296,37 @@ impl App {
         });
     }
 
+    #[cfg(unix)]
+    fn extract_key_as_root(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status = "正在请求 root 权限读取 QQ 内存（会弹出系统授权窗口）…".into();
+        let db = PathBuf::from(self.db_dir.trim());
+        let key_out = dirs::home_dir().unwrap_or_default().join(".qqnt-key");
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut log = |s: String| {
+                let _ = tx.send(Evt::Log(s));
+            };
+            let result = elevated_extract(&db, &key_out, &mut log)
+                .and_then(|_| dbmod::read_key_file(&key_out));
+            match result {
+                Ok(k) => {
+                    let _ = tx.send(Evt::Key(k));
+                    let _ = tx.send(Evt::Log(
+                        "已用 root 读取到密钥，并保存到 ~/.qqnt-key".into(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(Evt::Err(e));
+                }
+            }
+            let _ = tx.send(Evt::Done);
+        });
+    }
+
     fn start_export(&mut self) {
         if self.busy {
             return;
@@ -462,8 +493,13 @@ impl App {
                     self.status = format!("已导出到 {}", p.display());
                 }
                 Evt::Err(e) => {
-                    self.push_log(format!("错误: {}", e));
-                    self.status = format!("失败：{}", e);
+                    let hint = if e.contains("could not find the 16-byte key") {
+                        "\n提示：Ubuntu 默认的 yama ptrace_scope 会阻止读取其他进程内存。可点左下「以 root 读取内存」，或执行 sudo sysctl -w kernel.yama.ptrace_scope=0 后重试。"
+                    } else {
+                        ""
+                    };
+                    self.push_log(format!("错误: {e}{hint}"));
+                    self.status = format!("失败：{e}");
                 }
                 Evt::Done => {
                     self.busy = false;
@@ -851,6 +887,20 @@ impl App {
                 "未提取"
             }
         ));
+        if self.key.is_none() {
+            #[cfg(unix)]
+            if ui
+                .button(tr(en, "以 root 读取内存（授权）", "Read memory as root"))
+                .on_hover_text(tr(
+                    en,
+                    "通过 pkexec/sudo 弹出系统授权窗口；只读取 QQ 进程内存，密钥写入 ~/.qqnt-key",
+                    "Asks the system for root via pkexec/sudo, reads QQ memory only, saves the key to ~/.qqnt-key",
+                ))
+                .clicked()
+            {
+                self.extract_key_as_root();
+            }
+        }
         ui.label(format!("工作目录: {}", self.work_dir));
     }
 
@@ -1475,13 +1525,27 @@ impl eframe::App for App {
             .resizable(true)
             .default_width(340.0)
             .width_range(300.0..=520.0)
-            .show(ctx, |ui| self.side_panel(ui));
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.side_panel(ui);
+                    });
+            });
         if self.selected.is_some() {
             egui::SidePanel::right("inspector")
                 .resizable(true)
                 .default_width(340.0)
                 .width_range(260.0..=600.0)
-                .show(ctx, |ui| self.inspector(ui));
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.inspector(ui);
+                        });
+                });
         }
         egui::CentralPanel::default().show(ctx, |ui| self.central(ui));
         if self.busy {
@@ -1802,6 +1866,111 @@ fn make_demo_image() -> Option<PathBuf> {
     });
     img.save(&path).ok()?;
     Some(path)
+}
+
+#[cfg(unix)]
+fn owner_spec() -> Result<String, String> {
+    let uid = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let gid = std::process::Command::new("id")
+        .arg("-g")
+        .output()
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}:{}",
+        String::from_utf8_lossy(&uid.stdout).trim(),
+        String::from_utf8_lossy(&gid.stdout).trim()
+    ))
+}
+
+#[cfg(unix)]
+fn which(cmd: &str) -> bool {
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {cmd} >/dev/null 2>&1"))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn write_askpass() -> Option<std::path::PathBuf> {
+    let (prog, args) = if which("zenity") {
+        ("zenity", "--password --title=QQNT")
+    } else if which("kdialog") {
+        ("kdialog", "--password QQNT")
+    } else if which("yad") {
+        ("yad", "--entry --hide-text --title=QQNT")
+    } else {
+        return None;
+    };
+    let path = std::env::temp_dir().join(format!("qqnt-askpass-{}.sh", std::process::id()));
+    std::fs::write(&path, format!("#!/bin/sh\nexec {prog} {args}\n")).ok()?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    Some(path)
+}
+
+/// Re-run ourselves as root through pkexec (polkit prompt) or sudo -A.
+#[cfg(unix)]
+fn elevated_extract(
+    db: &std::path::Path,
+    key_out: &std::path::Path,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let args: Vec<String> = vec![
+        "--cli".into(),
+        "--extract-key".into(),
+        "--db-dir".into(),
+        db.display().to_string(),
+        "--key-out".into(),
+        key_out.display().to_string(),
+        "--owner".into(),
+        owner_spec()?,
+    ];
+    match std::process::Command::new("pkexec")
+        .arg(&exe)
+        .args(&args)
+        .status()
+    {
+        Ok(st) if st.success() => {
+            log("已通过 pkexec 完成内存读取".into());
+            return Ok(());
+        }
+        Ok(st) => log(format!(
+            "pkexec 未成功（退出码 {:?}），改用 sudo",
+            st.code()
+        )),
+        Err(e) => log(format!("pkexec 不可用（{e}），改用 sudo")),
+    }
+    let askpass = write_askpass();
+    if askpass.is_none() {
+        log("未找到 zenity/kdialog，sudo 可能只能在终端里输入密码".into());
+    }
+    let mut cmd = std::process::Command::new("sudo");
+    cmd.arg("-A").arg(&exe).args(&args);
+    if let Some(ap) = &askpass {
+        cmd.env("SUDO_ASKPASS", ap);
+    }
+    let st = cmd.status().map_err(|e| format!("sudo 启动失败: {e}"))?;
+    if let Some(ap) = &askpass {
+        let _ = std::fs::remove_file(ap);
+    }
+    if st.success() {
+        log("已通过 sudo 完成内存读取".into());
+        Ok(())
+    } else {
+        Err(format!(
+            "提权读取失败（退出码 {:?}）。可在终端手动运行：\nsudo {} --cli --extract-key --db-dir {} --key-out {}",
+            st.code(),
+            exe.display(),
+            db.display(),
+            key_out.display()
+        ))
+    }
 }
 
 #[cfg(test)]

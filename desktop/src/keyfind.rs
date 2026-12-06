@@ -79,6 +79,24 @@ pub fn collect_candidates_exact(buf: &[u8], out: &mut HashSet<[u8; 16]>) {
     }
 }
 
+/// Persist a recovered key as `0600` (16 bytes + newline).
+pub fn write_key_file(path: &Path, key: &[u8; 16]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut f =
+        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    use std::io::Write;
+    f.write_all(key).map_err(|e| e.to_string())?;
+    f.write_all(b"\n").map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 fn load_verify_target(settings_clear: &Path) -> Result<([u8; 16], Vec<u8>), String> {
     let data = std::fs::read(settings_clear)
         .map_err(|e| format!("read {}: {}", settings_clear.display(), e))?;

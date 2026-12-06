@@ -201,6 +201,16 @@ python3 src/qqnt_export.py --input /tmp/dump.tsv --out-dir out --group 123456789
 如果提示 0 个候选，多半是 `kernel.yama.ptrace_scope=1`（Ubuntu 默认）阻止读取 QQ 内存，可
 `sudo sysctl -w kernel.yama.ptrace_scope=0` 后重试；若已成功提取过一次，可复用 `~/.qqnt-key` 或 `--key-file`。
 
+不想改系统设置，也可以只提权一次内存读取：
+
+```bash
+sudo ./qqnt-desktop --cli --extract-key            # 提取并写入 ~/.qqnt-key
+sudo ./qqnt-desktop --cli --extract-key --owner $(id -u):$(id -g)   # 自动 chown 回你的用户
+```
+
+GUI 左侧「以 root 读取内存（授权）」按钮会通过 pkexec/sudo 弹出系统授权窗口，效果相同。
+
+
 
 
 **QQ 必须开着吗？**

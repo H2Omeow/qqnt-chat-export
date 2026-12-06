@@ -3,6 +3,13 @@
 本项目遵循语义化版本。发布在 [Releases](https://github.com/H2Omeow/qqnt-chat-export/releases)，
 每个标签都会在 4 种原生 runner（Linux/Windows × x86_64/aarch64）上重新构建并附带 SHA256SUMS。
 
+## v0.8.3
+
+- 以 root 权限读取内存（可选）：
+  - GUI 左侧新增「以 root 读取内存（授权）」按钮，通过 `pkexec`（Polkit 弹窗）或 `sudo -A`（zenity/kdialog 密码框）请求一次授权；只读取 QQ 进程内存，密钥以 0600 写入 `~/.qqnt-key` 并 chown 回当前用户。
+  - 新增 root 助手命令 `sudo qqnt-desktop --cli --extract-key [--db-dir DIR] [--key-out FILE] [--owner UID:GID]`。
+  - 密钥提取失败的提示里补充 Ubuntu `yama ptrace_scope` 的处理方式。
+
 ## v0.8.2
 
 - 打包修复：GitHub Actions 的 artifact 会丢失可执行位，导致 tar.gz/AppImage 里的 `qqnt-desktop`

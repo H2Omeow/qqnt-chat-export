@@ -91,11 +91,12 @@ cargo build --release
 ./target/release/qqnt-desktop --cli --friend 42 --start 2026-12-03   # conv id from --list-chats
 ```
 
-**Windows / multi-arch**: every tag/release produces four packages on GitHub
-Actions — `linux-x86_64` + `linux-aarch64` (tar.gz, native arm64 runner) and
-`windows-x86_64` + `windows-aarch64` (zip); or build it yourself with
-`cargo build --release`. The tool auto-detects `Documents\Tencent Files\...\nt_db`,
-or you can pick the folder in the GUI.
+**Windows / multi-arch**: every tag/release publishes native packages from
+GitHub Actions — `linux-x86_64` + `linux-aarch64` (tar.gz, plus .deb/AppImage),
+`windows-x86_64` + `windows-aarch64` (zip; x86_64 also gets a setup.exe
+installer) and `SHA256SUMS`. Or build it yourself with `cargo build --release`.
+The tool auto-detects `Documents\Tencent Files\...\nt_db`, or you can pick the
+folder in the GUI.
 
 Quick crypto self-check (no full export needed):
 

@@ -48,7 +48,7 @@ cd qqnt-chat-export
 QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 ```
 
-## 桌面 GUI（Rust，跨平台；v0.6.0 起支持会话头像与最后消息预览/内联图片缩略图/过滤/中英切换/退出清理）
+## 桌面 GUI（Rust，跨平台；v0.6.1 起支持会话头像与最后消息预览/内联图片缩略图/过滤/中英切换/退出清理）
 
 `desktop/` 是独立的 Rust + `egui` 程序，同样的流程纯原生实现——不需要 Python、不需要系统 SQLCipher、不调用外部 `sqlite3`：
 
@@ -84,7 +84,7 @@ cargo build --release
 
 GUI 使用步骤：点「检测 QQ 数据目录」→「准备数据」（快照+解密+读会话列表）→ 左侧选群/好友 → 选起始日期 →「加载消息」→ 搜索/查看（点消息看右侧预览）→「导出 TXT / JSON / HTML」。
 
-**Windows / 多架构**：GitHub Actions 在打 tag / 发 release 时自动产出 4 个包——`linux-x86_64`、`linux-aarch64`（tar.gz）与 `windows-x86_64`、`windows-aarch64`（zip），跑在 GitHub 的 arm64 runner 上原生编译。也可以自行 `cargo build --release`。程序会自动探测 `Documents\Tencent Files\...\nt_db`，也可以在界面里手动选目录。
+**Windows / 多架构**：GitHub Actions 在打 tag / 发 release 时自动产出——`linux-x86_64`、`linux-aarch64`（tar.gz + .deb/AppImage）、`windows-x86_64`、`windows-aarch64`（zip，x86_64 另有 setup.exe 安装包），以及 `SHA256SUMS`；跑在 GitHub 的 arm64 runner 上原生编译。也可以自行 `cargo build --release`。程序会自动探测 `Documents\Tencent Files\...\nt_db`，也可以在界面里手动选目录。
 
 快速自检（不做完整导出，验证密钥与解密是否正确）：
 

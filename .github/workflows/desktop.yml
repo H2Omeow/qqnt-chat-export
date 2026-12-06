@@ -54,6 +54,25 @@ jobs:
       - name: cargo build (release)
         run: cargo build --release --manifest-path desktop/Cargo.toml
 
+      - name: Install Inno Setup
+        if: matrix.name == 'windows-x86_64'
+        run: choco install innosetup --no-progress -y
+
+      - name: Build Windows installer
+        if: matrix.name == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path desktop/Cargo.toml -Pattern '^version').Line.Split('"')[1]
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$ver" "/DArch=x86_64" "packaging\qqnt-desktop.iss"
+
+      - name: Upload installer
+        if: matrix.name == 'windows-x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qqnt-desktop-${{ matrix.name }}-installer
+          path: artifacts_win/*.exe
+          if-no-files-found: error
+
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
@@ -131,7 +150,7 @@ jobs:
 
   release:
     name: release
-    needs: build
+    needs: [build, package-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -141,29 +160,40 @@ jobs:
         with:
           path: artifacts
 
-      - name: Package assets
+      - name: Collect release assets
         run: |
-          cd artifacts
-          find . -mindepth 2 -type f \( -name '*.deb' -o -name '*.AppImage' \) -exec cp {} . \;
-          for d in */; do
-            name="${d%/}"
-            if compgen -G "$d*.exe" > /dev/null; then
-              (cd "$d" && zip -q -r "../${name}.zip" .)
-            elif compgen -G "$dqqnt-desktop" > /dev/null; then
-              (cd "$d" && tar czf "../${name}.tar.gz" .)
+          set -euo pipefail
+          shopt -s nullglob
+          VERSION=$(grep -m1 '^version' desktop/Cargo.toml | cut -d'"' -f2)
+          rm -rf out && mkdir -p out
+          for d in artifacts/qqnt-desktop-*; do
+            name=$(basename "$d")
+            case "$name" in
+              *-installer) cp "$d"/*.exe out/ 2>/dev/null || true; continue ;;
+            esac
+            if [ -f "$d/qqnt-desktop.exe" ]; then
+              arch=${name#qqnt-desktop-}
+              (cd "$d" && zip -q -9 -r "$PWD/../../out/qqnt-desktop-${VERSION}-${arch}.zip" .)
+              for f in "$d"/*-setup.exe; do [ -f "$f" ] && cp "$f" out/; done
+            elif [ -f "$d/qqnt-desktop" ]; then
+              arch=${name#qqnt-desktop-}
+              (cd "$d" && tar czf "$PWD/../../out/qqnt-desktop-${VERSION}-${arch}.tar.gz" .)
             fi
           done
-          sha256sum *.zip *.tar.gz 2>/dev/null > SHA256SUMS || true
-          [ -f "qqnt-desktop_*.deb" ] && sha256sum *.deb >> SHA256SUMS || true
-          [ -f "*.AppImage" ] && sha256sum *.AppImage >> SHA256SUMS 2>/dev/null || true
+          for f in artifacts/*/*.deb artifacts/*/*.AppImage; do
+            [ -f "$f" ] && cp "$f" out/
+          done
+          cd out
+          sha256sum * > SHA256SUMS
           ls -la
 
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/*.zip
-            artifacts/*.tar.gz
-            artifacts/*.deb
-            artifacts/*.AppImage
-            artifacts/SHA256SUMS
+            out/*.zip
+            out/*.tar.gz
+            out/*.deb
+            out/*.AppImage
+            out/*-setup.exe
+            out/SHA256SUMS
           generate_release_notes: true

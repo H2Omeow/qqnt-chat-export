@@ -17,6 +17,12 @@ pub struct State {
     /// `group:<id>` / `friend:<id>` of the chat selected in the GUI.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_chat: String,
+    /// 0 = follow system, 1 = light, 2 = dark.
+    #[serde(default)]
+    pub theme: u8,
+    /// UI zoom factor (0.85–1.35), 0 in old files means default 1.0.
+    #[serde(default)]
+    pub font_scale: f32,
 }
 
 pub fn path() -> PathBuf {

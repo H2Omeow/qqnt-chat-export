@@ -54,6 +54,10 @@ pub struct App {
     redact: bool,
     single_file: bool,
     pdf: bool,
+    settings_open: bool,
+    theme: u8,
+    font_scale: f32,
+    search_id: Option<egui::Id>,
     auto_global: Option<String>,
     status: String,
     log: Vec<String>,
@@ -203,6 +207,14 @@ impl App {
             redact: false,
             single_file: false,
             pdf: false,
+            settings_open: false,
+            theme: saved.theme,
+            font_scale: if saved.font_scale <= 0.0 {
+                1.0
+            } else {
+                saved.font_scale
+            },
+            search_id: None,
             auto_global: std::env::var("QQNT_AUTO_GLOBAL").ok(),
             status: "就绪：确认数据目录后点击「准备数据」".into(),
             log: Vec::new(),
@@ -784,6 +796,13 @@ impl App {
                     self.push_log("没有找到 QQ 数据目录".into());
                 }
             }
+            if ui
+                .small_button("⚙")
+                .on_hover_text(tr(en, "设置", "Settings"))
+                .clicked()
+            {
+                self.settings_open = !self.settings_open;
+            }
             ui.label(tr(en, "数据目录:", "DB dir:"));
             ui.add(egui::TextEdit::singleline(&mut self.db_dir).desired_width(
                 if ui.available_width() > 640.0 {
@@ -807,6 +826,75 @@ impl App {
             }
         });
         ui.add_space(4.0);
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let en = self.lang_en;
+        let mut open = self.settings_open;
+        let mut changed = false;
+        egui::Window::new(tr(en, "设置", "Settings"))
+            .id(egui::Id::new("qqnt-settings"))
+            .default_width(360.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr(en, "主题", "Theme"));
+                    for (v, zh, e) in [
+                        (0u8, "跟随系统", "system"),
+                        (1, "浅色", "light"),
+                        (2, "深色", "dark"),
+                    ] {
+                        if ui.selectable_label(self.theme == v, tr(en, zh, e)).clicked() {
+                            self.theme = v;
+                            changed = true;
+                        }
+                    }
+                });
+                let mut scale = self.font_scale;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut scale, 0.85..=1.35)
+                            .text(tr(en, "界面缩放", "zoom")),
+                    )
+                    .changed()
+                {
+                    self.font_scale = scale;
+                    changed = true;
+                }
+                ui.checkbox(&mut self.lang_en, tr(en, "English UI", "English UI"));
+                ui.separator();
+                ui.label(format!(
+                    "{}: {}",
+                    tr(en, "版本", "version"),
+                    env!("CARGO_PKG_VERSION")
+                ));
+                ui.label(tr(
+                    en,
+                    "解密参数: SQLCipher 4 · 页 4096 · PBKDF2-SHA512 4000 轮 · HMAC-SHA1",
+                    "Cipher: SQLCipher 4 · page 4096 · PBKDF2-SHA512 4000 iters · HMAC-SHA1",
+                ));
+                ui.label(tr(
+                    en,
+                    "快捷键: Ctrl+F 搜索 · Ctrl+↑/↓ 上一个/下一个 · Esc 关闭 · F5 重新加载 · Ctrl+E 导出",
+                    "Shortcuts: Ctrl+F search · Ctrl+↑/↓ prev/next · Esc close · F5 reload · Ctrl+E export",
+                ));
+                ui.separator();
+                ui.label(tr(
+                    en,
+                    "SILK 语音：QQ 的 .silk 需要专用解码器，当前版本在系统中打开原始文件；如需内置解码请关注后续版本。",
+                    "SILK voice: QQ stores .silk which needs a dedicated decoder; this build opens the raw file.",
+                ));
+            });
+        self.settings_open = open;
+        if changed {
+            let mut st = state::load();
+            st.theme = self.theme;
+            st.font_scale = self.font_scale;
+            let _ = state::save(&st);
+        }
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
@@ -1005,6 +1093,18 @@ impl App {
             ui.collapsing(tr(en, "每日统计", "Per day"), |ui| {
                 for (d, c) in &stats.days {
                     ui.label(format!("{}: {}", d, c));
+                }
+            });
+            ui.collapsing(tr(en, "活跃时段", "Hour heatmap"), |ui| {
+                let mut hours = [0u32; 24];
+                for m in &self.messages {
+                    let h: usize = m.time()[..2].parse().unwrap_or(0);
+                    hours[h.min(23)] += 1;
+                }
+                let max = hours.iter().copied().max().unwrap_or(1).max(1);
+                for (h, &c) in hours.iter().enumerate() {
+                    let bar = "█".repeat((c as f32 / max as f32 * 40.0) as usize);
+                    ui.label(format!("{:02}:00 {:>5} {}", h, c, bar));
                 }
             });
             ui.collapsing(tr(en, "类型统计", "By type"), |ui| {
@@ -1260,6 +1360,7 @@ impl App {
                     .desired_width(320.0)
                     .hint_text(tr(en, "内容或昵称", "text or sender")),
             );
+            self.search_id = Some(r.id);
             if r.changed() {
                 self.filter_dirty = true;
                 self.match_pos = 0;
@@ -1299,14 +1400,11 @@ impl App {
                 }
             }
         }
-        if (go_next || go_prev) && !self.filtered.is_empty() {
-            let n = self.filtered.len();
-            self.match_pos = if go_prev {
-                (self.match_pos + n - 1) % n
-            } else {
-                (self.match_pos + 1) % n
-            };
-            self.scroll_to_row = Some(self.match_pos);
+        if go_next {
+            self.match_step(1);
+        }
+        if go_prev {
+            self.match_step(-1);
         }
 
         struct Row {
@@ -1498,6 +1596,17 @@ fn draw_thumbnail(
 
 /// Select a message and scroll it into view (clearing filters if needed).
 impl App {
+    fn match_step(&mut self, delta: i32) {
+        let n = self.filtered.len();
+        if n == 0 || delta == 0 {
+            return;
+        }
+        let n_i = n as i32;
+        let pos = ((self.match_pos as i32 + delta).rem_euclid(n_i)) as usize;
+        self.match_pos = pos;
+        self.scroll_to_row = Some(pos);
+    }
+
     fn jump_to_msg(&mut self, mi: usize) {
         self.selected = Some(mi);
         if let Some(pos) = self.filtered.iter().position(|&x| x == mi) {
@@ -2248,6 +2357,64 @@ impl eframe::App for App {
             ));
         }
         self.drain_events(ctx);
+        // theme / zoom from settings
+        let pref = match self.theme {
+            1 => egui::ThemePreference::Light,
+            2 => egui::ThemePreference::Dark,
+            _ => egui::ThemePreference::System,
+        };
+        ctx.set_theme(pref);
+        if (ctx.zoom_factor() - self.font_scale).abs() > 1e-3 {
+            ctx.set_zoom_factor(self.font_scale);
+        }
+        // keyboard shortcuts
+        let mut want_focus = false;
+        let mut step = 0i32;
+        let mut close = false;
+        let mut reload = false;
+        let mut do_export = false;
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::F) {
+                want_focus = true;
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowDown) {
+                step = 1;
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowUp) {
+                step = -1;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                close = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::F5) {
+                reload = true;
+            }
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::E) {
+                do_export = true;
+            }
+        });
+        if want_focus {
+            if let Some(id) = self.search_id {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        if step != 0 {
+            self.match_step(step);
+        }
+        if close {
+            if self.viewer.is_some() {
+                self.viewer = None;
+            } else if self.selected.is_some() {
+                self.selected = None;
+            }
+        }
+        if reload && !self.busy && self.plain.is_some() && self.group_idx.is_some() {
+            self.start_load();
+        }
+        if do_export && !self.busy && !self.messages.is_empty() {
+            self.start_export();
+        }
+        self.settings_window(ctx);
         if self.viewer.is_none() {
             if let Ok(p) = std::env::var("QQNT_AUTO_VIEWER") {
                 if !p.is_empty() {

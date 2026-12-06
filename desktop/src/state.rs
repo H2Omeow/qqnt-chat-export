@@ -8,6 +8,15 @@ use std::path::PathBuf;
 pub struct State {
     /// `group:<id>` / `friend:<id>` -> last exported message timestamp.
     pub chats: BTreeMap<String, i64>,
+    /// Last used database directory (for convenience across launches).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub db_dir: String,
+    /// Last used work directory.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub work_dir: String,
+    /// `group:<id>` / `friend:<id>` of the chat selected in the GUI.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_chat: String,
 }
 
 pub fn path() -> PathBuf {
@@ -42,5 +51,20 @@ pub fn mark(kind: &str, id: i64, last_ts: i64) {
     let k = key(kind, id);
     let cur = st.chats.get(&k).copied().unwrap_or(0);
     st.chats.insert(k, cur.max(last_ts));
+    let _ = save(&st);
+}
+
+/// Persist the directories used by the GUI so the next launch starts in the
+/// same place (they are plain paths, never message content).
+pub fn save_prefs(db_dir: &str, work_dir: &str) {
+    let mut st = load();
+    st.db_dir = db_dir.to_string();
+    st.work_dir = work_dir.to_string();
+    let _ = save(&st);
+}
+
+pub fn remember_chat(kind: &str, id: i64) {
+    let mut st = load();
+    st.last_chat = key(kind, id);
     let _ = save(&st);
 }

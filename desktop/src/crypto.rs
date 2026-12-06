@@ -227,7 +227,7 @@ pub fn wal_pages(
     Ok((frames, db_size))
 }
 
-fn wal_checksum(data: &[u8], state: (u32, u32), big_endian: bool) -> (u32, u32) {
+pub(crate) fn wal_checksum(data: &[u8], state: (u32, u32), big_endian: bool) -> (u32, u32) {
     let mut s0 = state.0;
     let mut s1 = state.1;
     let read = |b: &[u8]| {
@@ -343,6 +343,126 @@ mod tests {
         let keys = derive_keys(b"0123456789abcdef", &[7u8; 16]);
         let page = vec![0xabu8; PAGE];
         assert!(decrypt_page(&page, 2, &keys).is_err());
+    }
+
+    // ---------------- synthetic database helpers (test only) ----------------
+
+    fn encrypt_page(
+        plain: &[u8],
+        pgno: u32,
+        keys: &Keys,
+        iv: &[u8; 16],
+        salt: &[u8; 16],
+    ) -> Vec<u8> {
+        use cbc::cipher::{BlockEncryptMut, KeyIvInit};
+        let header = if pgno == 1 { 16 } else { 0 };
+        let mut out = vec![0u8; PAGE];
+        if pgno == 1 {
+            out[..16].copy_from_slice(salt);
+        }
+        let enc = cbc::Encryptor::<Aes256>::new((&keys.enc).into(), iv.into());
+        let ct = enc.encrypt_padded_vec_mut::<NoPadding>(&plain[header..CIPHER_END]);
+        out[header..CIPHER_END].copy_from_slice(&ct);
+        out[CIPHER_END..IV_END].copy_from_slice(iv);
+        let mut mac = Hmac::<Sha1>::new_from_slice(&keys.mac).expect("hmac");
+        mac.update(&out[header..IV_END]);
+        mac.update(&pgno.to_le_bytes());
+        out[IV_END..MAC_END].copy_from_slice(&mac.finalize().into_bytes());
+        out
+    }
+
+    /// Build a WAL whose frames replace whole committed transactions.
+    fn build_wal(frames: &[(u32, &[u8], u32)], salt: &[u8; 16]) -> Vec<u8> {
+        let be = |v: u32| v.to_be_bytes();
+        let salt1 = u32::from_be_bytes(salt[..4].try_into().unwrap());
+        let salt2 = u32::from_be_bytes(salt[4..8].try_into().unwrap());
+        let mut hdr = [0u8; 32];
+        hdr[..4].copy_from_slice(&[0x37, 0x7f, 0x06, 0x83]);
+        hdr[8..12].copy_from_slice(&be(PAGE as u32));
+        hdr[16..20].copy_from_slice(&be(salt1));
+        hdr[20..24].copy_from_slice(&be(salt2));
+        let mut state = (0u32, 0u32);
+        state = wal_checksum(&hdr[..24], state, true);
+        hdr[24..28].copy_from_slice(&be(state.0));
+        hdr[28..32].copy_from_slice(&be(state.1));
+        let mut wal = hdr.to_vec();
+        for (pgno, page, dbsize) in frames {
+            let mut fh = [0u8; 24];
+            fh[0..4].copy_from_slice(&be(*pgno));
+            fh[4..8].copy_from_slice(&be(*dbsize));
+            fh[8..12].copy_from_slice(&be(salt1));
+            fh[12..16].copy_from_slice(&be(salt2));
+            let mut ck = wal_checksum(&fh[..8], state, true);
+            ck = wal_checksum(page, ck, true);
+            fh[16..20].copy_from_slice(&be(ck.0));
+            fh[20..24].copy_from_slice(&be(ck.1));
+            state = ck;
+            wal.extend_from_slice(&fh);
+            wal.extend_from_slice(page);
+        }
+        wal
+    }
+
+    fn tmp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("qqnt-crypto-{}-{}", std::process::id(), name))
+    }
+
+    #[test]
+    fn decrypt_db_with_wal_roundtrip() {
+        let pass = b"abcdefgh12345678";
+        let salt = [0x11u8; 16];
+        let keys = derive_keys(pass, &salt);
+        let iv = |p: u32| {
+            let mut v = [0u8; 16];
+            v[..4].copy_from_slice(&p.to_be_bytes());
+            v
+        };
+        // Plaintext pages only carry CIPHER_END bytes; the 48-byte trailer
+        // (IV + HMAC + unused padding) is not part of the plaintext.
+        let mk = |fill: u8| {
+            let mut p = vec![0u8; PAGE];
+            p[..16].copy_from_slice(b"SQLite format 3\0");
+            for b in p.iter_mut().take(CIPHER_END).skip(16) {
+                *b = fill;
+            }
+            p
+        };
+        let p1 = mk(0x21);
+        let p2 = mk(0x22);
+        let p3 = mk(0x33);
+        let mut db = vec![0u8; 1024]; // QQ's fake header, never inspected
+        db.extend_from_slice(&encrypt_page(&p1, 1, &keys, &iv(1), &salt));
+        db.extend_from_slice(&encrypt_page(&p2, 2, &keys, &iv(2), &salt));
+        db.extend_from_slice(&encrypt_page(&p3, 3, &keys, &iv(3), &salt));
+        let db_path = tmp_path("db");
+        let wal_path = tmp_path("wal");
+        let out_path = tmp_path("out");
+        std::fs::write(&db_path, &db).unwrap();
+
+        // WAL committed transaction replaces page 2 and grows the db to 4 pages.
+        let p2b = mk(0x44);
+        let p4 = mk(0x55);
+        let f2 = encrypt_page(&p2b, 2, &keys, &iv(2), &salt);
+        let f4 = encrypt_page(&p4, 4, &keys, &iv(4), &salt);
+        let wal = build_wal(&[(2, &f2, 0), (4, &f4, 4)], &salt);
+        std::fs::write(&wal_path, &wal).unwrap();
+
+        if std::fs::metadata(&out_path).is_ok() {
+            std::fs::remove_file(&out_path).unwrap();
+        }
+        let (pages, bad) =
+            decrypt_db_with_wal(&db_path, &wal_path, &out_path, 1024, pass, &mut |_, _| {})
+                .unwrap();
+        assert_eq!((pages, bad), (4, 0));
+        let plain = std::fs::read(&out_path).unwrap();
+        assert_eq!(plain.len(), 4 * PAGE);
+        assert_eq!(&plain[..16], b"SQLite format 3\0");
+        assert_eq!(&plain[PAGE..PAGE + CIPHER_END], &p2b[..CIPHER_END]);
+        assert_eq!(&plain[2 * PAGE..2 * PAGE + CIPHER_END], &p3[..CIPHER_END]);
+        assert_eq!(&plain[3 * PAGE..3 * PAGE + CIPHER_END], &p4[..CIPHER_END]);
+        for p in [&db_path, &wal_path, &out_path] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

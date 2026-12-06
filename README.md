@@ -1,12 +1,18 @@
 # QQNT 聊天记录导出（Linux / Windows · 只读）
 
-[English](README.en.md)
+[English](README.en.md) · [更新日志](CHANGELOG.md)
 
 把自己电脑上 QQ NT 版（Linux QQ / Windows QQ）的聊天记录导出成 **TXT / JSON / HTML**——不需要重新登录、不修改 QQ 客户端、不实现任何 QQ 协议。工具只做一件事：在 QQ 运行时读取它自己写在本机的数据库文件，从进程内存里取出数据库密钥，解密后导出。
 
 > 为什么做这个：2026 年 11 月，一批通过协议接入 QQ 的框架（NapCat、snowLuma 等）收到腾讯律师函后相继删库。本项目不碰协议、不依赖任何会被下线的外部服务，只依赖 [SQLCipher](https://github.com/sqlcipher/sqlcipher) 和你磁盘上本来就属于你的数据。
 
 > ⚠️ 仅限个人备份自己的数据。不要传播他人聊天内容，并遵守当地法律与 QQ 用户协议。
+
+## 界面预览
+
+![QQNT 聊天记录导出器界面](docs/screenshot.png)
+
+> 截图由内置演示模式生成（`QQNT_DEMO=1 ./qqnt-desktop`），聊天内容为合成数据，不含任何真实记录。
 
 ## 功能
 
@@ -48,7 +54,7 @@ cd qqnt-chat-export
 QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 ```
 
-## 桌面 GUI（Rust，跨平台；v0.6.1 起支持会话头像与最后消息预览/内联图片缩略图/过滤/中英切换/退出清理）
+## 桌面 GUI（Rust，跨平台；会话头像与最后消息预览/内联图片缩略图/过滤/中英切换/退出清理/演示模式）
 
 `desktop/` 是独立的 Rust + `egui` 程序，同样的流程纯原生实现——不需要 Python、不需要系统 SQLCipher、不调用外部 `sqlite3`：
 
@@ -71,6 +77,7 @@ cd desktop
 cargo build --release
 
 ./target/release/qqnt-desktop                    # 启动 GUI
+QQNT_DEMO=1 ./target/release/qqnt-desktop        # 演示模式（合成数据，不读任何本地文件）
 ./target/release/qqnt-desktop --cli --list-chats # 列出所有群/好友会话
 ./target/release/qqnt-desktop --cli --group 123456789 --start 2026-12-03
 ./target/release/qqnt-desktop --cli --friend 42 --start 2026-12-03   # 会话 ID 见 --list-chats

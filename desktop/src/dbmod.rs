@@ -633,3 +633,63 @@ pub fn parse_key_bytes(data: &[u8]) -> Result<[u8; 16], String> {
     }
     Err("key must be 16 raw bytes or 32 hex characters".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::wal_checksum;
+
+    fn be(v: u32) -> [u8; 4] {
+        v.to_be_bytes()
+    }
+
+    #[test]
+    fn strip_db_replays_committed_wal_frames() {
+        let dir = std::env::temp_dir().join(format!("qqnt-strip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("nt_msg.db");
+        let wal_path = dir.join("nt_msg.db-wal");
+        let dst = dir.join("out.db");
+
+        let page = |fill: u8| vec![fill; 4096];
+        let mut db = vec![0u8; 1024]; // QQ pseudo header
+        db.extend_from_slice(&page(0x11));
+        db.extend_from_slice(&page(0x22));
+        std::fs::write(&src, &db).unwrap();
+
+        let salt = [7u32, 9u32];
+        let mut hdr = [0u8; 32];
+        hdr[..4].copy_from_slice(&[0x37, 0x7f, 0x06, 0x83]);
+        hdr[8..12].copy_from_slice(&be(4096));
+        hdr[16..20].copy_from_slice(&be(salt[0]));
+        hdr[20..24].copy_from_slice(&be(salt[1]));
+        let state = wal_checksum(&hdr[..24], (0, 0), true);
+        hdr[24..28].copy_from_slice(&be(state.0));
+        hdr[28..32].copy_from_slice(&be(state.1));
+
+        let newpage = page(0x33);
+        let mut fh = [0u8; 24];
+        fh[0..4].copy_from_slice(&be(2)); // page number
+        fh[4..8].copy_from_slice(&be(2)); // database size after commit
+        fh[8..12].copy_from_slice(&be(salt[0]));
+        fh[12..16].copy_from_slice(&be(salt[1]));
+        let ck = wal_checksum(&fh[..8], state, true);
+        let ck = wal_checksum(&newpage, ck, true);
+        fh[16..20].copy_from_slice(&be(ck.0));
+        fh[20..24].copy_from_slice(&be(ck.1));
+
+        let mut wal = hdr.to_vec();
+        wal.extend_from_slice(&fh);
+        wal.extend_from_slice(&newpage);
+        std::fs::write(&wal_path, &wal).unwrap();
+
+        let written = strip_db(&src, &wal_path, &dst).unwrap();
+        assert_eq!(written, 2 * 4096);
+        let out = std::fs::read(&dst).unwrap();
+        assert_eq!(out.len(), 2 * 4096);
+        assert_eq!(&out[..4096], &page(0x11)[..]);
+        assert_eq!(&out[4096..], &page(0x33)[..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

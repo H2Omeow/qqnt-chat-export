@@ -4,7 +4,7 @@ use crate::dbmod::{self, Chat};
 use crate::export;
 use crate::keyfind;
 use crate::media::MediaIndex;
-use crate::model::{Msg, Stats};
+use crate::model::{Msg, Part, Stats};
 use crate::state;
 use eframe::egui;
 use std::collections::HashMap;
@@ -63,6 +63,7 @@ pub struct App {
     re: Option<regex::Regex>,
     lang_en: bool,
     cleanup_on_exit: bool,
+    demo: bool,
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -78,21 +79,33 @@ impl App {
         let start = (chrono::Local::now().date_naive() - chrono::Duration::days(7))
             .format("%Y-%m-%d")
             .to_string();
+        let saved = state::load();
         let db_dir = dbmod::detect_nt_db()
             .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        Self {
+            .unwrap_or_else(|| saved.db_dir.clone());
+        let demo = env_flag("QQNT_DEMO", false);
+        let (chats, messages) = if demo {
+            demo_data()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut app = Self {
+            demo,
+            chats,
+            messages,
             db_dir,
-            work_dir: cache.join("qqnt-desktop/work").display().to_string(),
+            work_dir: if saved.work_dir.is_empty() {
+                cache.join("qqnt-desktop/work").display().to_string()
+            } else {
+                saved.work_dir.clone()
+            },
             key_path: home.join(".qqnt-key").display().to_string(),
             export_dir: home.join("qqnt-export").display().to_string(),
             key: None,
-            chats: Vec::new(),
-            group_idx: None,
+            group_idx: if demo { Some(0) } else { None },
             start_date: start,
             end_date: String::new(),
             search: std::env::var("QQNT_AUTO_SEARCH").unwrap_or_default(),
-            messages: Vec::new(),
             filtered: Vec::new(),
             filter_dirty: true,
             stats: None,
@@ -120,7 +133,16 @@ impl App {
             re: None,
             lang_en: false,
             cleanup_on_exit: false,
+        };
+        if demo {
+            app.plain = Some(PathBuf::from("demo"));
+            app.status = "演示模式：合成数据，无需解密".into();
+            app.filter_dirty = true;
+            app.apply_filter();
+            app.stats = Some(Stats::from(&app.messages));
+            app.log.push("demo mode: synthetic chats loaded".into());
         }
+        app
     }
 
     fn push_log(&mut self, s: String) {
@@ -134,6 +156,7 @@ impl App {
         if self.busy {
             return;
         }
+        state::save_prefs(&self.db_dir, &self.work_dir);
         let db_dir = PathBuf::from(self.db_dir.trim());
         if !db_dir.is_dir() {
             self.status = format!("数据目录不存在: {}", db_dir.display());
@@ -368,6 +391,18 @@ impl App {
                             }
                         }
                     }
+                    if self.group_idx.is_none() {
+                        let st = state::load();
+                        if !st.last_chat.is_empty() {
+                            if let Some(pos) = self
+                                .chats
+                                .iter()
+                                .position(|c| state::key(chat_kind_tag(c), c.id) == st.last_chat)
+                            {
+                                self.group_idx = Some(pos);
+                            }
+                        }
+                    }
                     if self.group_idx.is_none() && !self.chats.is_empty() {
                         self.group_idx = Some(0);
                     }
@@ -480,6 +515,12 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.heading(tr(en, "QQNT 聊天记录导出器", "QQNT Chat Exporter"));
+            if self.demo {
+                ui.label(
+                    egui::RichText::new(tr(en, "演示模式", "DEMO"))
+                        .color(egui::Color32::from_rgb(240, 170, 60)),
+                );
+            }
             ui.add_space(12.0);
             if ui
                 .button(tr(en, "检测 QQ 数据目录", "Detect QQ dir"))
@@ -499,12 +540,13 @@ impl App {
                     260.0
                 },
             ));
-            if ui
-                .add_sized(
-                    [96.0, 22.0],
-                    egui::Button::new(tr(en, "准备数据", "Prepare")),
-                )
-                .clicked()
+            if !self.demo
+                && ui
+                    .add_sized(
+                        [96.0, 22.0],
+                        egui::Button::new(tr(en, "准备数据", "Prepare")),
+                    )
+                    .clicked()
             {
                 self.start_prepare();
             }
@@ -532,6 +574,9 @@ impl App {
                     );
                     if resp.clicked() {
                         self.group_idx = Some(i);
+                        if let Some(c) = self.chats.get(i) {
+                            state::remember_chat(chat_kind_tag(c), c.id);
+                        }
                     }
                     let bg = if selected {
                         ui.visuals().selection.bg_fill
@@ -1209,6 +1254,100 @@ fn avatar_color(s: &str) -> egui::Color32 {
         hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3);
     }
     PALETTE[(hash % PALETTE.len() as u64) as usize]
+}
+
+/// Synthetic chats/messages used by `QQNT_DEMO=1` so the UI can be
+/// screenshotted or tried without touching any local QQ data.
+fn demo_data() -> (Vec<Chat>, Vec<Msg>) {
+    let now = chrono::Local::now();
+    let day0 = now - chrono::Duration::days(2);
+    let day1 = now - chrono::Duration::days(1);
+    let image = make_demo_image();
+    let text = |ts: i64, dir: i32, who: &str, s: &str| Msg {
+        ts,
+        dir,
+        uid: String::new(),
+        qq: String::new(),
+        card: who.into(),
+        nick: String::new(),
+        seq: 0,
+        reply_seq: 0,
+        parts: vec![Part {
+            kind: "text".into(),
+            text: s.into(),
+            ..Default::default()
+        }],
+    };
+    let image_msg = |ts: i64, dir: i32, who: &str, name: &str| Msg {
+        ts,
+        dir,
+        uid: String::new(),
+        qq: String::new(),
+        card: who.into(),
+        nick: String::new(),
+        seq: 0,
+        reply_seq: 0,
+        parts: vec![Part {
+            kind: "image".into(),
+            text: name.into(),
+            name: Some(name.into()),
+            local: image.as_ref().map(|p| p.display().to_string()),
+            ..Default::default()
+        }],
+    };
+    let t = |d: chrono::DateTime<chrono::Local>, h: u32, m: u32| {
+        d.date_naive()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .single()
+            .unwrap()
+            .timestamp()
+    };
+    let msgs = vec![
+        text(t(day0, 19, 2), 0, "示例群友·小明", "晚上好，今晚开黑吗？"),
+        text(t(day0, 19, 3), 1, "我", "可以，等我吃完饭"),
+        image_msg(t(day0, 19, 40), 0, "示例群友·阿狸", "screenshot.png"),
+        text(t(day0, 19, 41), 0, "示例群友·小明", "这图太真实了，笑死"),
+        text(t(day0, 20, 5), 1, "我", "九点准时开，先睡一会儿"),
+        text(t(day1, 0, 30), 0, "示例群友·小明", "人呢？都几点了"),
+        text(t(day1, 0, 31), 0, "示例群友·阿狸", "来了来了，刚上线"),
+        text(t(day1, 0, 32), 1, "我", "来了，开房吧"),
+        text(t(day1, 21, 10), 0, "示例群友·阿狸", "今天这把打得漂亮"),
+        text(t(day1, 21, 12), 1, "我", "明天继续"),
+    ];
+    let chats = vec![
+        dbmod::Chat {
+            id: 1000001,
+            kind: dbmod::ChatKind::Group,
+            name: "示例群 A".into(),
+            count: msgs.len() as i64,
+            last_ts: msgs.last().map(|m| m.ts).unwrap_or(0),
+            last_text: msgs.last().map(|m| m.display_text()).unwrap_or_default(),
+        },
+        dbmod::Chat {
+            id: 1000001,
+            kind: dbmod::ChatKind::Friend,
+            name: "示例好友·小红".into(),
+            count: 1,
+            last_ts: now.timestamp() - 3600,
+            last_text: "在吗？".into(),
+        },
+    ];
+    (chats, msgs)
+}
+
+fn make_demo_image() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join("qqnt-demo");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("welcome.png");
+    let img = image::RgbaImage::from_fn(320, 180, |x, y| {
+        let r = (40 + x * 150 / 320) as u8;
+        let g = (70 + y * 120 / 180) as u8;
+        image::Rgba([r, g, 210, 255])
+    });
+    img.save(&path).ok()?;
+    Some(path)
 }
 
 #[cfg(test)]

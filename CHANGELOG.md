@@ -3,6 +3,16 @@
 本项目遵循语义化版本。发布在 [Releases](https://github.com/H2Omeow/qqnt-chat-export/releases)，
 每个标签都会在 4 种原生 runner（Linux/Windows × x86_64/aarch64）上重新构建并附带 SHA256SUMS。
 
+## v0.10.0
+
+- 导出增强（阶段 3）：
+  - 新增 **Markdown**（按日分节、消息列表）与 **Excel .xlsx**（带表头样式、列宽、日期/时间/发送者/类型/文本）。
+  - 新增 **单文件 HTML**：图片以 base64 data URI 内嵌，可离线单文件分享（`--single-html` / GUI 勾选）。
+  - 新增 **脱敏模式**：长数字串（QQ 号/电话等）打码为 `******`，导出 TXT/MD/HTML/JSON/CSV/XLSX 同步生效（`--redact` / GUI 勾选）。
+  - 新增 **PDF 导出**：调用系统 Chromium/Chrome/Edge 无头打印（`--pdf` / GUI 勾选），找不到浏览器时给出明确提示。
+  - 合并转发在 TXT/Markdown/HTML 里展开为嵌套内容（HTML 用 `<details>` 折叠）。
+- 修复：保存明文库已存在时不再因磁盘空间检查被拒（GUI 与 CLI 都复用缓存）。
+
 ## v0.9.0
 
 - 阅读体验（阶段 1）：

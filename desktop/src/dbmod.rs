@@ -470,7 +470,7 @@ pub fn search_messages(
             break;
         }
     }
-    out.sort_by(|a, b| b.ts.cmp(&a.ts));
+    out.sort_by_key(|h| std::cmp::Reverse(h.ts));
     log(format!("搜索完成：命中 {} 条", out.len()));
     Ok(out)
 }

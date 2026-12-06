@@ -50,6 +50,13 @@ pub fn write_txt(messages: &[Msg], path: &Path) -> Result<(), String> {
             }
         }
         writeln!(w, "{}", line).map_err(|e| e.to_string())?;
+        for p in &m.parts {
+            if matches!(p.kind.as_str(), "forward" | "forward_old") {
+                for line in crate::model::forward_lines(p) {
+                    writeln!(w, "    > {}", line).map_err(|e| e.to_string())?;
+                }
+            }
+        }
     }
     w.flush().map_err(|e| e.to_string())?;
     Ok(())
@@ -86,15 +93,31 @@ pub fn write_stats(stats: &Stats, path: &Path) -> Result<(), String> {
 }
 
 /// Render one message part: inline media when a local file was copied.
-fn part_html(p: &Part) -> String {
+type Embedder<'a> = &'a dyn Fn(&Part) -> Option<Vec<u8>>;
+
+fn part_html(p: &Part, embed: Option<Embedder<'_>>) -> String {
+    let data_uri = |bytes: &[u8]| -> String {
+        let mime = mime_of(&p.rel).unwrap_or("application/octet-stream");
+        format!("data:{};base64,{}", mime, b64(bytes))
+    };
     match p.kind.as_str() {
-        "image" => match &p.rel {
-            Some(rel) => format!(
-                "<img class=\"mimg\" src=\"{}\" loading=\"lazy\" alt=\"\">",
-                escape(rel)
-            ),
-            None => escape(&p.text),
-        },
+        "image" => {
+            if let Some(f) = embed {
+                if let Some(bytes) = f(p) {
+                    return format!(
+                        "<img class=\"mimg\" src=\"{}\" loading=\"lazy\" alt=\"\">",
+                        data_uri(&bytes)
+                    );
+                }
+            }
+            match &p.rel {
+                Some(rel) => format!(
+                    "<img class=\"mimg\" src=\"{}\" loading=\"lazy\" alt=\"\">",
+                    escape(rel)
+                ),
+                None => escape(&p.text),
+            }
+        }
         "voice" => match &p.rel {
             Some(rel) => format!(
                 "<audio controls preload=\"none\" src=\"{}\"></audio>",
@@ -109,6 +132,19 @@ fn part_html(p: &Part) -> String {
             ),
             None => escape(&p.text),
         },
+        "forward" | "forward_old" => {
+            let lines = crate::model::forward_lines(p);
+            let mut out = String::from("<details class=\"mfw\"><summary>");
+            out.push_str(&escape(&p.text));
+            out.push_str(&format!("（{} 条）</summary><div>", lines.len()));
+            for line in lines {
+                out.push_str("<div class=\"mfwline\">");
+                out.push_str(&escape(&line));
+                out.push_str("</div>");
+            }
+            out.push_str("</div></details>");
+            out
+        }
         "file" => match &p.rel {
             Some(rel) => format!(
                 "<a class=\"mfile\" href=\"{}\" download>{}</a>",
@@ -121,13 +157,62 @@ fn part_html(p: &Part) -> String {
     }
 }
 
-fn parts_html(m: &Msg) -> String {
+fn escape_md(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('*', "\\*")
+        .replace('_', "\\_")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('`', "\\`")
+}
+
+fn mime_of(rel: &Option<String>) -> Option<&'static str> {
+    let name = rel.as_deref()?.to_lowercase();
+    let ext = name.rsplit('.').next()?;
+    Some(match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        _ => return None,
+    })
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(T[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(T[(b[2] & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn parts_html(m: &Msg, embed: Option<Embedder<'_>>) -> String {
     let mut out = String::new();
     for (i, p) in m.parts.iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        out.push_str(&part_html(p));
+        out.push_str(&part_html(p, embed));
     }
     out
 }
@@ -138,6 +223,29 @@ pub fn write_html(
     title: &str,
     stats: &Stats,
     group_id: i64,
+) -> Result<(), String> {
+    write_html_impl(messages, path, title, stats, group_id, None)
+}
+
+/// Self-contained HTML: images are inlined as base64 data URIs.
+pub fn write_html_single(
+    messages: &[Msg],
+    path: &Path,
+    title: &str,
+    stats: &Stats,
+    group_id: i64,
+    embed: &dyn Fn(&Part) -> Option<Vec<u8>>,
+) -> Result<(), String> {
+    write_html_impl(messages, path, title, stats, group_id, Some(embed))
+}
+
+fn write_html_impl(
+    messages: &[Msg],
+    path: &Path,
+    title: &str,
+    stats: &Stats,
+    group_id: i64,
+    embed: Option<Embedder<'_>>,
 ) -> Result<(), String> {
     let mut s = String::with_capacity(messages.len() * 220 + 8192);
     s.push_str("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
@@ -165,7 +273,7 @@ main{max-width:960px;margin:0 auto;padding:18px 20px 80px}
 .hide{display:none}
 .mimg{max-width:420px;max-height:320px;border-radius:6px;display:block;margin:4px 0}
 .mvid{max-width:480px;border-radius:6px;display:block;margin:4px 0}
-.mfile{color:var(--me)}
+.mfile{color:var(--me)}\n.mfw{margin:2px 0;color:var(--muted);font-size:14px}\n.mfwline{padding-left:14px;color:var(--text)}
 </style></head><body>"#,
     );
     s.push_str("<header><h1>");
@@ -211,7 +319,7 @@ main{max-width:960px;margin:0 auto;padding:18px 20px 80px}
             "<span class=\"who{}\">{}</span><span class=\"txt\">{}</span></div>",
             if is_sys { " sys" } else { "" },
             escape(&m.sender_label()),
-            parts_html(m)
+            parts_html(m, embed)
         ));
     }
     s.push_str("</main><script>");
@@ -224,6 +332,218 @@ document.querySelectorAll('.day').forEach(el=>{let n=el.nextElementSibling;let a
     );
     s.push_str("</script></body></html>");
     std::fs::write(path, s).map_err(|e| e.to_string())
+}
+
+/// Mask long digit runs (QQ numbers, phone numbers) for screenshots/publishing.
+pub fn redact_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.chars().count() >= 6 {
+            out.push_str("******");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            run.push(ch);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Clone messages with digit runs masked in text-like fields.
+pub fn redact_messages(messages: &[Msg]) -> Vec<Msg> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            m.nick = redact_text(&m.nick);
+            m.card = redact_text(&m.card);
+            for p in &mut m.parts {
+                p.text = redact_text(&p.text);
+            }
+            m
+        })
+        .collect()
+}
+
+/// Markdown export: day headings with one bullet per message.
+pub fn write_markdown(
+    messages: &[Msg],
+    path: &Path,
+    title: &str,
+    group_id: i64,
+) -> Result<(), String> {
+    let mut out = String::with_capacity(messages.len() * 120 + 512);
+    out.push_str(&format!("# {}（{}）\n\n", title, group_id));
+    let mut day = String::new();
+    for m in messages {
+        if m.day() != day {
+            day = m.day();
+            out.push_str(&format!("\n## {}\n\n", day));
+        }
+        let who = if m.parts.iter().all(|p| p.kind == "system") {
+            format!("*{}*", m.sender_label())
+        } else {
+            format!("**{}**", m.sender_label())
+        };
+        out.push_str(&format!("- `{}` {}：{}\n", m.time(), who, m.display_text()));
+        for p in &m.parts {
+            if matches!(p.kind.as_str(), "forward" | "forward_old") {
+                for line in crate::model::forward_lines(p) {
+                    out.push_str(&format!("  - {}\n", escape_md(&line)));
+                }
+            }
+        }
+    }
+    std::fs::write(path, out).map_err(|e| e.to_string())
+}
+
+/// Excel workbook export (one sheet, styled header, auto width approximation).
+pub fn write_xlsx(messages: &[Msg], path: &Path) -> Result<(), String> {
+    use rust_xlsxwriter::{Format, Workbook};
+    let mut wb = Workbook::new();
+    let header = Format::new().set_bold().set_background_color(0xDDEBF7);
+    let ws = wb.add_worksheet();
+    let cols = [
+        "日期",
+        "时间",
+        "时间戳",
+        "方向",
+        "发送者",
+        "QQ",
+        "UID",
+        "序号",
+        "回复序号",
+        "类型",
+        "文本",
+    ];
+    let mut widths = [10u16, 10, 12, 6, 18, 14, 30, 8, 8, 14, 80];
+    for (c, name) in cols.iter().enumerate() {
+        ws.write_string_with_format(0, c as u16, *name, &header)
+            .map_err(|e| e.to_string())?;
+    }
+    for (r, m) in messages.iter().enumerate() {
+        let row = r as u32 + 1;
+        let kinds: Vec<&str> = m.parts.iter().map(|p| p.kind.as_str()).collect();
+        let dir = match m.dir {
+            1 | 2 => "本人",
+            3 => "系统",
+            _ => "他人",
+        };
+        let vals = [
+            m.day(),
+            m.time(),
+            m.ts.to_string(),
+            dir.to_string(),
+            m.sender_label(),
+            m.qq.clone(),
+            m.uid.clone(),
+            m.seq.to_string(),
+            m.reply_seq.to_string(),
+            kinds.join("|"),
+            m.display_text(),
+        ];
+        for (c, v) in vals.iter().enumerate() {
+            if c == 2 || c == 7 || c == 8 {
+                ws.write_number(row, c as u16, v.parse::<f64>().unwrap_or(0.0))
+                    .map_err(|e| e.to_string())?;
+            } else {
+                ws.write_string(row, c as u16, v)
+                    .map_err(|e| e.to_string())?;
+            }
+            let want = (v.chars().count() as u16).clamp(6, 90);
+            if want > widths[c] {
+                widths[c] = want;
+            }
+        }
+    }
+    for (c, w) in widths.iter().enumerate() {
+        ws.set_column_width(c as u16, *w)
+            .map_err(|e| e.to_string())?;
+    }
+    wb.save(path).map_err(|e| e.to_string())
+}
+
+/// Convert a local HTML file to PDF with a headless Chromium-family browser.
+pub fn html_to_pdf(html: &Path, pdf: &Path) -> Result<(), String> {
+    let browser = find_browser().ok_or_else(|| {
+        "未找到 Chromium/Chrome/Edge；PDF 导出需要其中之一（或改用打印为 PDF）".to_string()
+    })?;
+    let status = std::process::Command::new(&browser)
+        .arg("--headless=new")
+        .arg("--disable-gpu")
+        .arg("--no-pdf-header-footer")
+        .arg(format!("--print-to-pdf={}", pdf.display()))
+        .arg(format!("file://{}", html.display()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success()
+        && pdf.is_file()
+        && std::fs::metadata(pdf)
+            .map(|m| m.len() > 1024)
+            .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err(format!("浏览器生成 PDF 失败（{}）", browser.display()))
+    }
+}
+
+fn find_browser() -> Option<std::path::PathBuf> {
+    const CANDIDATES: &[&str] = &[
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "microsoft-edge",
+        "msedge",
+        "chrome",
+    ];
+    for name in CANDIDATES {
+        if let Some(p) = which(name) {
+            return Some(p);
+        }
+    }
+    let extra = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    ];
+    extra
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+fn which(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    if cfg!(windows) {
+        if let Ok(extra) = std::env::var("PATH") {
+            dirs.extend(std::env::split_paths(&extra));
+        }
+    }
+    for dir in dirs {
+        for ext in ["", ".exe"] {
+            let cand = dir.join(format!("{}{}", name, ext));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 /// CSV export: one row per message, UTF-8 with a BOM so Excel detects it.
@@ -460,6 +780,48 @@ mod tests {
         assert!(html.contains("media/cat.jpg"));
         assert!(html.contains(&day));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_file_html_embeds_images_and_redacts() {
+        use crate::model::Part;
+        let dir = std::env::temp_dir().join(format!("qqnt-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+        std::fs::write(dir.join("a.png"), &png).unwrap();
+        let mut m = msg(
+            1_797_000_000,
+            0,
+            "小明",
+            vec![
+                Part {
+                    kind: "text".into(),
+                    text: "我的 QQ 是 123456789，电话 13800138000".into(),
+                    ..Default::default()
+                },
+                Part {
+                    kind: "image".into(),
+                    text: "[图片] a.png".into(),
+                    rel: Some("a.png".into()),
+                    ..Default::default()
+                },
+            ],
+        );
+        m.nick = "小明 987654321".into();
+        let redacted = redact_messages(&[m.clone()]);
+        assert!(redacted[0].nick.contains("******"));
+        assert!(redacted[0].parts[0].text.contains("******"));
+        assert!(!redacted[0].parts[0].text.contains("123456789"));
+
+        let stats = Stats::from(&[m.clone()]);
+        let path = dir.join("single.html");
+        write_html_single(&[m], &path, "测试", &stats, 1, &|p: &Part| {
+            p.rel.as_ref().and_then(|r| std::fs::read(dir.join(r)).ok())
+        })
+        .unwrap();
+        let html = std::fs::read_to_string(&path).unwrap();
+        assert!(html.contains("data:image/png;base64,"), "{html}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

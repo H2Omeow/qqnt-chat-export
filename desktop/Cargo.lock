@@ -2793,7 +2793,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qqnt-desktop"
-version = "0.8.3"
+version = "0.10.0"
 dependencies = [
  "aes",
  "cbc",
@@ -2808,13 +2808,14 @@ dependencies = [
  "regex",
  "rfd",
  "rusqlite",
+ "rust_xlsxwriter",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
  "subtle",
  "windows",
- "zip",
+ "zip 2.6.1",
 ]
 
 [[package]]
@@ -3057,6 +3058,15 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
+]
+
+[[package]]
+name = "rust_xlsxwriter"
+version = "0.90.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2be778223b36bb449b2ef2df4856ced2d311680818a7310db5c5dc370170f935"
+dependencies = [
+ "zip 4.6.1",
 ]
 
 [[package]]
@@ -4914,6 +4924,20 @@ dependencies = [
  "zeroize",
  "zopfli",
  "zstd",
+]
+
+[[package]]
+name = "zip"
+version = "4.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caa8cd6af31c3b31c6631b8f483848b91589021b28fffe50adada48d4f4d2ed1"
+dependencies = [
+ "arbitrary",
+ "crc32fast",
+ "flate2",
+ "indexmap",
+ "memchr",
+ "zopfli",
 ]
 
 [[package]]

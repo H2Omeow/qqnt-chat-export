@@ -138,8 +138,9 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let need = total
         .saturating_add(total / 10)
         .saturating_add(256 * 1024 * 1024);
+    let reused = dbmod::plain_ready(&work).is_some();
     if let Some(free) = dbmod::free_bytes(&work) {
-        if free < need {
+        if !reused && free < need {
             return Err(format!(
                 "磁盘剩余 {}，按数据库大小（{}）预计需要约 {} 临时空间；请清理磁盘或换一个 --work 目录",
                 crate::export::human_bytes(free),
@@ -280,6 +281,9 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         ));
     }
     let stats = Stats::from(&msgs);
+    let redact = args.iter().any(|a| a == "--redact");
+    let single = args.iter().any(|a| a == "--single-html");
+    let pdf = args.iter().any(|a| a == "--pdf");
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
 
     if !no_media && !msgs.is_empty() {
@@ -295,11 +299,37 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if redact {
+        msgs = export::redact_messages(&msgs);
+        log("redacted digit runs".to_string());
+    }
     let base = out_dir.join(format!("{}-{}_{}", prefix, id, sanitize(&name)));
+    export::write_markdown(&msgs, &base.with_extension("md"), &name, id)?;
+    if single {
+        export::write_html_single(
+            &msgs,
+            &base.with_extension("single.html"),
+            &name,
+            &stats,
+            id,
+            &|p: &crate::model::Part| {
+                p.rel
+                    .as_ref()
+                    .and_then(|r| std::fs::read(out_dir.join(r)).ok())
+            },
+        )?;
+    }
     export::write_txt(&msgs, &base.with_extension("txt"))?;
     export::write_json(&msgs, &base.with_extension("json"))?;
     export::write_csv(&msgs, &base.with_extension("csv"))?;
     export::write_html(&msgs, &base.with_extension("html"), &name, &stats, id)?;
+    export::write_xlsx(&msgs, &base.with_extension("xlsx"))?;
+    if pdf {
+        match export::html_to_pdf(&base.with_extension("html"), &base.with_extension("pdf")) {
+            Ok(()) => log("pdf written".to_string()),
+            Err(e) => log(format!("pdf failed: {e}")),
+        }
+    }
     export::write_stats(&stats, &base.with_extension("stats.json"))?;
     let zipped = export::zip_media(&out_dir, &base.with_extension("media.zip")).unwrap_or(0);
     log(format!("packed {} media files into media.zip", zipped));

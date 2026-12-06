@@ -51,6 +51,9 @@ pub struct App {
     global_hits: Vec<dbmod::SearchHit>,
     searching: bool,
     pending_focus: Option<(i64, i64)>,
+    redact: bool,
+    single_file: bool,
+    pdf: bool,
     auto_global: Option<String>,
     status: String,
     log: Vec<String>,
@@ -197,6 +200,9 @@ impl App {
             global_hits: Vec::new(),
             searching: false,
             pending_focus: None,
+            redact: false,
+            single_file: false,
+            pdf: false,
             auto_global: std::env::var("QQNT_AUTO_GLOBAL").ok(),
             status: "就绪：确认数据目录后点击「准备数据」".into(),
             log: Vec::new(),
@@ -465,6 +471,9 @@ impl App {
         }
         let stats = Stats::from(&msgs);
         let nt_data = self.nt_data.clone();
+        let redact = self.redact;
+        let single = self.single_file;
+        let pdf = self.pdf;
         let tx = self.tx.clone();
         self.busy = true;
         self.status = format!("导出中（{} 条）…", msgs.len());
@@ -481,12 +490,40 @@ impl App {
                         missing = m;
                     }
                 }
+                if redact {
+                    msgs = export::redact_messages(&msgs);
+                }
                 let safe = format!("{}_{}", group, sanitize(&name));
                 let base = dir.join(safe);
+                export::write_markdown(&msgs, &base.with_extension("md"), &name, group)?;
+                if single {
+                    export::write_html_single(
+                        &msgs,
+                        &base.with_extension("single.html"),
+                        &name,
+                        &stats,
+                        group,
+                        &|p: &crate::model::Part| {
+                            p.rel.as_ref().and_then(|r| std::fs::read(dir.join(r)).ok())
+                        },
+                    )?;
+                }
                 export::write_txt(&msgs, &base.with_extension("txt"))?;
                 export::write_json(&msgs, &base.with_extension("json"))?;
                 export::write_csv(&msgs, &base.with_extension("csv"))?;
                 export::write_html(&msgs, &base.with_extension("html"), &name, &stats, group)?;
+                export::write_xlsx(&msgs, &base.with_extension("xlsx"))?;
+                if pdf {
+                    match export::html_to_pdf(
+                        &base.with_extension("html"),
+                        &base.with_extension("pdf"),
+                    ) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            let _ = tx.send(Evt::Log(format!("PDF 导出失败：{}", e)));
+                        }
+                    }
+                }
                 export::write_stats(&stats, &base.with_extension("stats.json"))?;
                 let zipped =
                     export::zip_media(&dir, &base.with_extension("media.zip")).unwrap_or(0);
@@ -1031,7 +1068,15 @@ impl App {
                                         label.push_str(&format!(" ({})", m.qq));
                                     }
                                     let sel = self.member_filter.as_deref() == Some(m.uid.as_str());
-                                    if ui.selectable_label(sel, label).clicked() {
+                                    let resp =
+                                        ui.selectable_label(sel, label).on_hover_text(format!(
+                                            "{} {} · {} {}",
+                                            tr(en, "入群", "joined"),
+                                            m.join_ts,
+                                            tr(en, "最后发言", "last msg"),
+                                            m.last_ts
+                                        ));
+                                    if resp.clicked() {
                                         clicked = if sel {
                                             Some(String::new())
                                         } else {
@@ -1124,6 +1169,18 @@ impl App {
                 .desired_width(f32::max(160.0, ui.available_width() - 8.0)),
         );
         ui.add_space(2.0);
+        ui.checkbox(
+            &mut self.redact,
+            tr(en, "脱敏（数字打码）", "redact digits"),
+        );
+        ui.checkbox(
+            &mut self.single_file,
+            tr(en, "单文件 HTML（内嵌图片）", "single-file HTML"),
+        );
+        ui.checkbox(
+            &mut self.pdf,
+            tr(en, "生成 PDF（浏览器打印）", "also PDF (browser)"),
+        );
         if ui
             .add_sized(
                 [ui.available_width(), 24.0],
@@ -1594,9 +1651,7 @@ fn load_animation(
     }
     for (i, frame) in frames.into_iter().enumerate() {
         let delay = frame.delay().numer_denom_ms().0 as f32 / 1000.0;
-        let img = image::DynamicImage::ImageRgba8(frame.into_buffer());
-        let img = if i == 0 { img } else { img };
-        let rgba = img.to_rgba8();
+        let rgba = image::DynamicImage::ImageRgba8(frame.into_buffer()).to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
         let tex = ctx.load_texture(

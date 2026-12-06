@@ -29,6 +29,8 @@ pub struct Chat {
     pub name: String,
     pub count: i64,
     pub last_ts: i64,
+    /// short preview of the newest message body
+    pub last_text: String,
 }
 
 impl Chat {
@@ -454,6 +456,27 @@ fn open_ro(path: &Path) -> Result<rusqlite::Connection, String> {
 
 /// List all known chats: groups (from group_info.db) and friends with history
 /// (from profile_info.db + c2c_msg_table).
+/// Turn a raw 40800 body into a short one-line preview.
+fn preview_of(body: &[u8]) -> String {
+    let parts = crate::model::decode_body(body);
+    let mut text = String::new();
+    for p in parts {
+        let t = p.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(t);
+        if text.chars().count() > 60 {
+            break;
+        }
+    }
+    let text: String = text.chars().take(60).collect();
+    text.replace('\n', " ")
+}
+
 pub fn load_chats(
     nt_plain: &Path,
     gi_plain: &Path,
@@ -476,6 +499,38 @@ pub fn load_chats(
             }) {
                 for (id, c, ts) in rows.flatten() {
                     group_stats.insert(id, (c, ts.unwrap_or(0)));
+                }
+            }
+        }
+    }
+
+    // newest message preview per chat
+    let mut group_last: std::collections::HashMap<i64, String> = Default::default();
+    let mut friend_last: std::collections::HashMap<i64, String> = Default::default();
+    if let Ok(conn) = open_ro(nt_plain) {
+        for (sql, map) in [
+            (
+                "SELECT g.\"40030\", g.\"40800\" FROM group_msg_table g JOIN (\
+                 SELECT \"40030\" AS id, MAX(\"40050\") AS ts FROM group_msg_table GROUP BY \"40030\"\
+                 ) m ON g.\"40030\"=m.id AND g.\"40050\"=m.ts",
+                &mut group_last,
+            ),
+            (
+                "SELECT c.\"40027\", c.\"40800\" FROM c2c_msg_table c JOIN (\
+                 SELECT \"40027\" AS id, MAX(\"40050\") AS ts FROM c2c_msg_table GROUP BY \"40027\"\
+                 ) m ON c.\"40027\"=m.id AND c.\"40050\"=m.ts",
+                &mut friend_last,
+            ),
+        ] {
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+                }) {
+                    for (id, body) in rows.flatten() {
+                        if let Some(body) = body {
+                            map.entry(id).or_insert_with(|| preview_of(&body));
+                        }
+                    }
                 }
             }
         }
@@ -519,6 +574,7 @@ pub fn load_chats(
                 name,
                 count,
                 last_ts,
+                last_text: group_last.get(&id).cloned().unwrap_or_default(),
             });
         }
     }
@@ -582,6 +638,7 @@ pub fn load_chats(
                         name,
                         count,
                         last_ts,
+                        last_text: friend_last.get(&conv).cloned().unwrap_or_default(),
                     });
                 }
             }

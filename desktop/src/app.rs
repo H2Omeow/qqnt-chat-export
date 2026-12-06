@@ -524,9 +524,50 @@ impl App {
             .show(ui, |ui| {
                 for (i, c) in self.chats.iter().enumerate() {
                     let selected = self.group_idx == Some(i);
-                    let label = c.label();
-                    if ui.selectable_label(selected, label).clicked() {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 42.0),
+                        egui::Sense::click(),
+                    );
+                    if resp.clicked() {
                         self.group_idx = Some(i);
+                    }
+                    let bg = if selected {
+                        ui.visuals().selection.bg_fill
+                    } else if resp.hovered() {
+                        ui.visuals().widgets.hovered.bg_fill
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(rect, 4.0, bg);
+                    // round avatar with the first character of the name
+                    let ac = egui::pos2(rect.left() + 18.0, rect.center().y);
+                    let color = avatar_color(&c.name);
+                    ui.painter().circle_filled(ac, 13.0, color);
+                    ui.painter().text(
+                        ac,
+                        egui::Align2::CENTER_CENTER,
+                        first_char(&c.name),
+                        egui::FontId::proportional(13.0),
+                        egui::Color32::WHITE,
+                    );
+                    let x = rect.left() + 36.0;
+                    let title = format!("{} {}", c.kind_tag(), clip(&c.name, 22));
+                    ui.painter().text(
+                        egui::pos2(x, rect.top() + 5.0),
+                        egui::Align2::LEFT_TOP,
+                        title,
+                        egui::FontId::proportional(14.0),
+                        ui.visuals().strong_text_color(),
+                    );
+                    ui.painter().text(
+                        egui::pos2(x, rect.top() + 23.0),
+                        egui::Align2::LEFT_TOP,
+                        clip(&c.last_text, 30),
+                        egui::FontId::proportional(11.0),
+                        ui.visuals().weak_text_color(),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                 }
             });
@@ -1127,6 +1168,45 @@ fn ttc_first_face(data: &[u8]) -> Option<Vec<u8>> {
 
 fn work_dir_path(s: &str) -> PathBuf {
     PathBuf::from(s.trim())
+}
+
+/// Truncate a string to `n` characters (no ellipsis when shorter).
+fn clip(s: &str, n: usize) -> String {
+    let s = s.trim();
+    let count = s.chars().count();
+    if count <= n {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(n).collect();
+        format!("{cut}…")
+    }
+}
+
+fn first_char(s: &str) -> String {
+    s.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Deterministic pleasant colour derived from a name.
+fn avatar_color(s: &str) -> egui::Color32 {
+    const PALETTE: [egui::Color32; 8] = [
+        egui::Color32::from_rgb(0x5b, 0x8d, 0xef),
+        egui::Color32::from_rgb(0x8a, 0x6c, 0xe8),
+        egui::Color32::from_rgb(0x2f, 0xa3, 0x8f),
+        egui::Color32::from_rgb(0xd9, 0x7c, 0x2f),
+        egui::Color32::from_rgb(0xc6, 0x53, 0x6f),
+        egui::Color32::from_rgb(0x3f, 0x9a, 0xd1),
+        egui::Color32::from_rgb(0x74, 0x9a, 0x3c),
+        egui::Color32::from_rgb(0xb0, 0x5a, 0x9b),
+    ];
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+    }
+    PALETTE[(hash % PALETTE.len() as u64) as usize]
 }
 
 #[cfg(test)]

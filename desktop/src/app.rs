@@ -37,6 +37,9 @@ pub struct App {
     search: String,
     messages: Vec<Msg>,
     filtered: Vec<usize>,
+    /// Lowercased display text per message, so typing in the search box does
+    /// not re-render every message on each keystroke.
+    search_text: Vec<String>,
     filter_dirty: bool,
     stats: Option<Stats>,
     plain: Option<PathBuf>,
@@ -109,6 +112,7 @@ impl App {
             end_date: String::new(),
             search: std::env::var("QQNT_AUTO_SEARCH").unwrap_or_default(),
             filtered: Vec::new(),
+            search_text: Vec::new(),
             filter_dirty: true,
             stats: None,
             plain: None,
@@ -427,6 +431,11 @@ impl App {
                 }
                 Evt::Loaded(msgs, stats) => {
                     self.messages = msgs;
+                    self.search_text = self
+                        .messages
+                        .iter()
+                        .map(|m| m.display_text().to_lowercase())
+                        .collect();
                     self.stats = Some(stats);
                     self.filter_dirty = true;
                     self.status = format!("已加载 {} 条消息", self.messages.len());
@@ -474,7 +483,7 @@ impl App {
             .messages
             .iter()
             .enumerate()
-            .filter(|(_, m)| {
+            .filter(|(i, m)| {
                 if let Some(e) = end_ts {
                     if m.ts >= e {
                         return false;
@@ -499,11 +508,19 @@ impl App {
                 if q.is_empty() {
                     return true;
                 }
-                let text = m.display_text();
                 let who = m.sender_label();
                 match &re {
-                    Some(re) => re.is_match(&text) || re.is_match(&who),
-                    None => text.to_lowercase().contains(&q) || who.to_lowercase().contains(&q),
+                    Some(re) => {
+                        let text = m.display_text();
+                        re.is_match(&text) || re.is_match(&who)
+                    }
+                    None => {
+                        self.search_text
+                            .get(*i)
+                            .map(|t| t.contains(&q))
+                            .unwrap_or(false)
+                            || who.to_lowercase().contains(&q)
+                    }
                 }
             })
             .map(|(i, _)| i)

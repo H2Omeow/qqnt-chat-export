@@ -193,8 +193,48 @@ jobs:
           sha256sum * > SHA256SUMS
           ls -la
 
+      - name: Build release body from README
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          repo = os.environ["REPO"]
+          ref = os.environ["REF"]
+          blob = f"https://github.com/{repo}/blob/{ref}/"
+          raw = f"https://raw.githubusercontent.com/{repo}/{ref}/"
+
+          text = open("README.md", encoding="utf-8").read()
+
+          def image(m):
+              label, url = m.group(1), m.group(2).strip()
+              if re.match(r"(https?://|#|mailto:)", url):
+                  return m.group(0)
+              return f"![{label}]({raw}{url.lstrip('./')})"
+
+          def link(m):
+              label, url = m.group(1), m.group(2).strip()
+              if re.match(r"(https?://|#|mailto:)", url):
+                  return m.group(0)
+              return f"[{label}]({blob}{url.lstrip('./')})"
+
+          text = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", image, text)
+          text = re.sub(r"(?<!!)\[([^\]]*)\]\(([^)]+)\)", link, text)
+
+          header = f"""# QQNT 聊天记录导出 {ref}
+
+          > 本页正文是仓库 README 的发布快照；下载资产见页面底部，完整说明/更新记录/安全边界见仓库。
+
+          """
+          open("release-body.md", "w", encoding="utf-8").write(header + text)
+          PY
+
       - uses: softprops/action-gh-release@v2
         with:
+          body_path: release-body.md
           files: |
             out/*.zip
             out/*.tar.gz
@@ -202,4 +242,3 @@ jobs:
             out/*.AppImage
             out/*-setup.exe
             out/SHA256SUMS
-          generate_release_notes: true

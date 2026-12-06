@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 pub struct MediaIndex {
     /// lowercase file name -> (preference score, path); Ori beats Thumb/Temp.
     files: HashMap<String, (u8, PathBuf)>,
+    /// system emoji id ("283") -> local png/apng path.
+    emoji: HashMap<String, PathBuf>,
+    /// emoji name ("/宕机") -> emoji id, loaded from emoji-related/emoji.zip.
+    emoji_names: HashMap<String, String>,
 }
 
 impl MediaIndex {
@@ -23,7 +27,47 @@ impl MediaIndex {
                 walk(&base, 0, &mut files);
             }
         }
-        MediaIndex { files }
+        let mut emoji = HashMap::new();
+        let resource = nt_data.join("Emoji/BaseEmojiSyastems/EmojiSystermResource");
+        if resource.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&resource) {
+                for e in rd.flatten() {
+                    if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        continue;
+                    }
+                    let id = e.file_name().to_string_lossy().to_string();
+                    if !id.chars().all(|c| c.is_ascii_digit()) {
+                        continue;
+                    }
+                    for sub in ["png", "apng"] {
+                        for ext in ["png", "webp", "gif"] {
+                            let p = e.path().join(sub).join(format!("{id}.{ext}"));
+                            if p.is_file() {
+                                emoji.entry(id.clone()).or_insert(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let emoji_names = load_emoji_names(nt_data);
+        MediaIndex {
+            files,
+            emoji,
+            emoji_names,
+        }
+    }
+
+    /// Resolve a face message name (e.g. `[表情]/宕机` or `/宕机`) to a local image.
+    pub fn resolve_face(&self, text: &str) -> Option<PathBuf> {
+        let name = text.rsplit_once(']').map(|(_, r)| r.trim()).unwrap_or(text);
+        let name = if name.starts_with('/') {
+            name.to_string()
+        } else {
+            format!("/{name}")
+        };
+        let id = self.emoji_names.get(&name)?;
+        self.emoji.get(id).cloned()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -159,6 +203,42 @@ pub fn attach(
     (copied, missing)
 }
 
+/// Load the emoji name -> id table from `Emoji/emoji-related/emoji.zip`
+/// (`words.json`; the index in that list is the emoji id).
+fn load_emoji_names(nt_data: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let zip_path = nt_data.join("Emoji/emoji-related/emoji.zip");
+    let plain = nt_data.join("Emoji/emoji-related/words.json");
+    let data: Option<Vec<u8>> = if plain.is_file() {
+        std::fs::read(&plain).ok()
+    } else if zip_path.is_file() {
+        std::fs::File::open(&zip_path)
+            .ok()
+            .and_then(|f| zip::ZipArchive::new(f).ok())
+            .and_then(|mut z| {
+                let mut buf = Vec::new();
+                use std::io::Read;
+                z.by_name("words.json").ok()?.read_to_end(&mut buf).ok()?;
+                Some(buf)
+            })
+    } else {
+        None
+    };
+    let Some(data) = data else { return out };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) else {
+        return out;
+    };
+    let Some(words) = v.get("words").and_then(|w| w.as_array()) else {
+        return out;
+    };
+    for (i, w) in words.iter().enumerate() {
+        if let Some(name) = w.as_str() {
+            out.entry(name.to_string()).or_insert_with(|| i.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +259,26 @@ mod tests {
         assert!(norm("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").contains("_720.jpg"));
         assert!(idx.resolve("cccccccccccccccccccccccccccccccc").is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn emoji_resolution_works() {
+        let root = std::env::temp_dir().join(format!("qqnt-emoji-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let res = root.join("Emoji/BaseEmojiSyastems/EmojiSystermResource/2/png");
+        std::fs::create_dir_all(&res).unwrap();
+        std::fs::write(res.join("2.png"), b"fake").unwrap();
+        let related = root.join("Emoji/emoji-related");
+        std::fs::create_dir_all(&related).unwrap();
+        std::fs::write(
+            related.join("words.json"),
+            r#"{"words":["/aaa","/bbb","/宕机"]}"#.as_bytes(),
+        )
+        .unwrap();
+        let index = MediaIndex::scan(&root);
+        let got = index.resolve_face("[表情]/宕机").unwrap();
+        assert!(got.ends_with("2/png/2.png"), "got {got:?}");
+        assert!(index.resolve_face("/nope").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

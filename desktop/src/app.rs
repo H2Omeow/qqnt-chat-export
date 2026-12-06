@@ -90,15 +90,11 @@ fn link_ranges(text: &str) -> Vec<(usize, usize, String)> {
     while i < text.len() {
         let rest = &text[i..];
         let lower = rest.to_ascii_lowercase();
-        let start = if lower.starts_with("http://") || lower.starts_with("https://") {
-            Some(0)
-        } else if lower.starts_with("mailto:") {
-            Some(0)
-        } else if lower.starts_with("www.") {
-            Some(0)
-        } else {
-            None
-        };
+        let is_link = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+            || lower.starts_with("www.");
+        let start = if is_link { Some(0) } else { None };
         match start {
             Some(_) => {
                 let mut end = i;
@@ -112,7 +108,10 @@ fn link_ranges(text: &str) -> Vec<(usize, usize, String)> {
                 let mut e = end;
                 while e > i {
                     let c = text[..e].chars().next_back().unwrap();
-                    if matches!(c, '。' | '，' | '！' | '？' | ',' | '.' | '!' | '?' | ';' | ':' | ')' | '）') {
+                    if matches!(
+                        c,
+                        '。' | '，' | '！' | '？' | ',' | '.' | '!' | '?' | ';' | ':' | ')' | '）'
+                    ) {
                         e -= c.len_utf8();
                     } else {
                         break;
@@ -134,31 +133,6 @@ fn link_ranges(text: &str) -> Vec<(usize, usize, String)> {
         }
     }
     out
-}
-
-/// Render text with clickable links (used by the inspector).
-fn render_rich_text(ui: &mut egui::Ui, text: &str, en: bool) {
-    let links = link_ranges(text);
-    if links.is_empty() {
-        ui.add(egui::Label::new(text).selectable(true));
-        return;
-    }
-    ui.horizontal_wrapped(|ui| {
-        let mut last = 0usize;
-        for (a, b, url) in links {
-            if a > last {
-                ui.add(egui::Label::new(&text[last..a]).selectable(true));
-            }
-            ui.hyperlink_to(tr(en, "🔗 打开链接", "🔗 open link"), url.clone());
-            if b > last && b <= text.len() {
-                let _ = &text[last..a];
-            }
-            last = b;
-        }
-        if last < text.len() {
-            ui.add(egui::Label::new(&text[last..]).selectable(true));
-        }
-    });
 }
 
 impl App {
@@ -1420,7 +1394,6 @@ fn highlight_job(
     }
     // mention ranges: "@name" up to 24 chars, no whitespace inside
     let mut mention: Vec<(usize, usize)> = Vec::new();
-    let bytes = text.as_bytes();
     for (i, ch) in text.char_indices() {
         if ch != '@' {
             continue;
@@ -1428,7 +1401,8 @@ fn highlight_job(
         let mut end = i + 1;
         while end < text.len() {
             let c = text[end..].chars().next().unwrap();
-            if c.is_whitespace() || matches!(c, '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?') {
+            if c.is_whitespace() || matches!(c, '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?')
+            {
                 break;
             }
             end += c.len_utf8();
@@ -1464,7 +1438,11 @@ fn highlight_job(
         job.append(
             &text[a..b],
             0.0,
-            if is_search { hit.clone() } else { mention_fmt.clone() },
+            if is_search {
+                hit.clone()
+            } else {
+                mention_fmt.clone()
+            },
         );
         last = b;
     }
@@ -1508,6 +1486,26 @@ impl App {
                     }
                 } else if p.kind == "voice" || p.kind == "video" || p.kind == "file" {
                     ui.label(&p.text);
+                } else if p.kind == "face" {
+                    if let Some(img) = self.media.as_ref().and_then(|m| m.resolve_face(&p.text)) {
+                        if let Ok(im) = image::open(&img) {
+                            let im = im.thumbnail(96, 96);
+                            let rgba = im.to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let color =
+                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                            let tex = ui.ctx().load_texture(
+                                format!("face:{}", img.display()),
+                                color,
+                                Default::default(),
+                            );
+                            ui.image(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()));
+                        } else {
+                            ui.label(&p.text);
+                        }
+                    } else {
+                        ui.label(&p.text);
+                    }
                 } else {
                     ui.add(egui::Label::new(&p.text).selectable(true));
                     for (_, _, url) in link_ranges(&p.text).into_iter().take(2) {
@@ -1620,9 +1618,11 @@ impl App {
                     let rgba = img.to_rgba8();
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                    let tex = ui
-                        .ctx()
-                        .load_texture(path.display().to_string(), color, Default::default());
+                    let tex = ui.ctx().load_texture(
+                        path.display().to_string(),
+                        color,
+                        Default::default(),
+                    );
                     self.textures.insert(path.clone(), tex.clone());
                     tex
                 }
@@ -1682,7 +1682,9 @@ impl App {
             self.viewer = None;
             return;
         }
-        let Some(mut v) = self.viewer.take() else { return };
+        let Some(mut v) = self.viewer.take() else {
+            return;
+        };
         let mut action_next = 0i32;
         let mut close = false;
         let mut save_as = false;

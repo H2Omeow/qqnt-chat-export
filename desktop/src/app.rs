@@ -83,6 +83,84 @@ fn env_flag(name: &str, default: bool) -> bool {
     std::env::var(name).map(|v| v == "1").unwrap_or(default)
 }
 
+/// Find http(s)/mailto/www URLs inside `text`.
+fn link_ranges(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let lower = rest.to_ascii_lowercase();
+        let start = if lower.starts_with("http://") || lower.starts_with("https://") {
+            Some(0)
+        } else if lower.starts_with("mailto:") {
+            Some(0)
+        } else if lower.starts_with("www.") {
+            Some(0)
+        } else {
+            None
+        };
+        match start {
+            Some(_) => {
+                let mut end = i;
+                while end < text.len() {
+                    let c = text[end..].chars().next().unwrap();
+                    if c.is_whitespace() || matches!(c, '）' | '」' | '】' | '>' | '"') {
+                        break;
+                    }
+                    end += c.len_utf8();
+                }
+                let mut e = end;
+                while e > i {
+                    let c = text[..e].chars().next_back().unwrap();
+                    if matches!(c, '。' | '，' | '！' | '？' | ',' | '.' | '!' | '?' | ';' | ':' | ')' | '）') {
+                        e -= c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let url = text[i..e].to_string();
+                if url.len() > 8 {
+                    out.push((i, e, url));
+                }
+                i = e.max(i + 1);
+            }
+            None => {
+                let mut n = i + 1;
+                while n < text.len() && !text.is_char_boundary(n) {
+                    n += 1;
+                }
+                i = n;
+            }
+        }
+    }
+    out
+}
+
+/// Render text with clickable links (used by the inspector).
+fn render_rich_text(ui: &mut egui::Ui, text: &str, en: bool) {
+    let links = link_ranges(text);
+    if links.is_empty() {
+        ui.add(egui::Label::new(text).selectable(true));
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        let mut last = 0usize;
+        for (a, b, url) in links {
+            if a > last {
+                ui.add(egui::Label::new(&text[last..a]).selectable(true));
+            }
+            ui.hyperlink_to(tr(en, "🔗 打开链接", "🔗 open link"), url.clone());
+            if b > last && b <= text.len() {
+                let _ = &text[last..a];
+            }
+            last = b;
+        }
+        if last < text.len() {
+            ui.add(egui::Label::new(&text[last..]).selectable(true));
+        }
+    });
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_fonts(&cc.egui_ctx);
@@ -1340,16 +1418,54 @@ fn highlight_job(
             }
         }
     }
-    if ranges.is_empty() {
+    // mention ranges: "@name" up to 24 chars, no whitespace inside
+    let mut mention: Vec<(usize, usize)> = Vec::new();
+    let bytes = text.as_bytes();
+    for (i, ch) in text.char_indices() {
+        if ch != '@' {
+            continue;
+        }
+        let mut end = i + 1;
+        while end < text.len() {
+            let c = text[end..].chars().next().unwrap();
+            if c.is_whitespace() || matches!(c, '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?') {
+                break;
+            }
+            end += c.len_utf8();
+            if end - i > 24 * 4 {
+                break;
+            }
+        }
+        if end > i + 1 && end - i <= 24 * 4 {
+            mention.push((i, end));
+        }
+    }
+    let mention_fmt = egui::TextFormat {
+        color: egui::Color32::from_rgb(120, 200, 255),
+        background: egui::Color32::TRANSPARENT,
+        ..Default::default()
+    };
+    let mut events: Vec<(usize, usize, bool)> = Vec::new(); // (start, end, is_search)
+    events.extend(ranges.iter().map(|(a, b)| (*a, *b, true)));
+    events.extend(mention.iter().map(|(a, b)| (*a, *b, false)));
+    events.sort_by_key(|e| e.0);
+    if events.is_empty() {
         job.append(text, 0.0, plain(base));
         return job;
     }
-    let mut last = 0;
-    for (a, b) in ranges {
+    let mut last = 0usize;
+    for (a, b, is_search) in events {
+        if a < last {
+            continue;
+        }
         if a > last {
             job.append(&text[last..a], 0.0, plain(base));
         }
-        job.append(&text[a..b], 0.0, hit.clone());
+        job.append(
+            &text[a..b],
+            0.0,
+            if is_search { hit.clone() } else { mention_fmt.clone() },
+        );
         last = b;
     }
     if last < text.len() {
@@ -1363,6 +1479,13 @@ impl App {
         let en = self.lang_en;
         ui.horizontal(|ui| {
             ui.heading(tr(en, "消息详情", "Message"));
+            if ui.small_button(tr(en, "复制文本", "copy text")).clicked() {
+                if let Some(sel) = self.selected {
+                    if let Some(m) = self.messages.get(sel) {
+                        ui.ctx().copy_text(m.display_text());
+                    }
+                }
+            }
             if ui.small_button(tr(en, "关闭", "close")).clicked() {
                 self.selected = None;
             }
@@ -1383,8 +1506,20 @@ impl App {
                     if let Some(name) = &p.name {
                         ui.label(egui::RichText::new(name).small().weak());
                     }
-                } else {
+                } else if p.kind == "voice" || p.kind == "video" || p.kind == "file" {
                     ui.label(&p.text);
+                } else {
+                    ui.add(egui::Label::new(&p.text).selectable(true));
+                    for (_, _, url) in link_ranges(&p.text).into_iter().take(2) {
+                        let short: String = url.chars().take(28).collect();
+                        if ui
+                            .small_button(format!("🔗 {short}"))
+                            .on_hover_text(url.clone())
+                            .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                        }
+                    }
                 }
                 if p.kind == "reply"
                     && ui
@@ -2001,7 +2136,12 @@ fn demo_data() -> (Vec<Chat>, Vec<Msg>) {
             .timestamp()
     };
     let msgs = vec![
-        text(t(day0, 19, 2), 0, "示例群友·小明", "晚上好，今晚开黑吗？"),
+        text(
+            t(day0, 19, 2),
+            0,
+            "示例群友·小明",
+            "晚上好，今晚开黑吗？资料在 https://example.com/qqnt 这里 @示例群友·阿狸 记得看",
+        ),
         text(t(day0, 19, 3), 1, "我", "可以，等我吃完饭"),
         image_msg(t(day0, 19, 40), 0, "示例群友·阿狸", "screenshot.png"),
         text(t(day0, 19, 41), 0, "示例群友·小明", "这图太真实了，笑死"),

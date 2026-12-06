@@ -341,6 +341,140 @@ fn preview_of(body: &[u8]) -> String {
     text.replace('\n', " ")
 }
 
+/// Return the three plaintext databases if all of them already exist.
+pub fn plain_ready(work: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let nt = work.join("nt_msg.plain.db");
+    let gi = work.join("group_info.plain.db");
+    let pf = work.join("profile_info.plain.db");
+    if nt.is_file() && gi.is_file() && pf.is_file() {
+        Some((nt, gi, pf))
+    } else {
+        None
+    }
+}
+
+/// One global-search hit.
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub chat: Chat,
+    pub ts: i64,
+    pub seq: i64,
+    pub who: String,
+    pub text: String,
+}
+
+/// Search message bodies across all chats using a byte-level prefilter on the
+/// message-body column, then decode only the matching rows. Scans each table
+/// once instead of once per chat.
+pub fn search_messages(
+    nt_plain: &Path,
+    chats: &[Chat],
+    needle: &str,
+    limit: usize,
+    log: &mut dyn FnMut(String),
+) -> Result<Vec<SearchHit>, String> {
+    if needle.trim().is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let conn = open_ro(nt_plain)?;
+    let lowered = needle.to_lowercase();
+    let mut lookup: std::collections::HashMap<(i64, u8), &Chat> = Default::default();
+    for c in chats {
+        let k = match c.kind {
+            ChatKind::Group => 0u8,
+            ChatKind::Friend => 1u8,
+        };
+        lookup.entry((c.id, k)).or_insert(c);
+    }
+    let mut out: Vec<SearchHit> = Vec::new();
+    let mut per_chat: std::collections::HashMap<(i64, u8), usize> = Default::default();
+    for (table, key_col, kind) in [
+        ("group_msg_table", "`40030`", 0u8),
+        ("c2c_msg_table", "`40027`", 1u8),
+    ] {
+        let sql = format!(
+            "SELECT {key_col},`40050`,`40013`,`40020`,`40033`,`40090`,`40093`,\
+             `40011`,`40003`,`40850`,`40800` FROM {table} \
+             WHERE instr(`40800`, CAST(?1 AS BLOB)) > 0 \
+             ORDER BY `40050` DESC LIMIT 20000"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query([needle.as_bytes()]) else {
+            continue;
+        };
+        let mut scanned = 0usize;
+        while let Ok(Some(row)) = rows.next() {
+            scanned += 1;
+            let chat_id: i64 = row
+                .get::<_, Option<i64>>(0)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    row.get::<_, Option<String>>(0)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse().ok())
+                })
+                .unwrap_or(0);
+            let Some(chat) = lookup.get(&(chat_id, kind)) else {
+                continue;
+            };
+            let cols: Vec<String> = (1..10)
+                .map(|i| {
+                    row.get::<_, Option<String>>(i)
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            row.get::<_, Option<i64>>(i)
+                                .ok()
+                                .flatten()
+                                .map(|v| v.to_string())
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+            let body: Vec<u8> = row.get::<_, Vec<u8>>(10).unwrap_or_default();
+            let Some(m) = model::parse_row(&cols, body, None) else {
+                continue;
+            };
+            let text = m.display_text();
+            if !text.to_lowercase().contains(&lowered) {
+                continue;
+            }
+            let key = (chat_id, kind);
+            let n = per_chat.entry(key).or_insert(0);
+            if *n >= 40 {
+                continue;
+            }
+            *n += 1;
+            out.push(SearchHit {
+                chat: (*chat).clone(),
+                ts: m.ts,
+                seq: m.seq,
+                who: m.sender_label(),
+                text,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        log(format!(
+            "扫描 {}：{} 行匹配字节过滤，累计命中 {} 条",
+            table,
+            scanned,
+            out.len()
+        ));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out.sort_by(|a, b| b.ts.cmp(&a.ts));
+    log(format!("搜索完成：命中 {} 条", out.len()));
+    Ok(out)
+}
+
 pub fn load_chats(
     nt_plain: &Path,
     gi_plain: &Path,
@@ -692,4 +826,78 @@ mod tests {
         assert_eq!(&out[4096..], &page(0x33)[..]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// One row of `group_member3` for the member panel.
+#[derive(Clone, Debug, Default)]
+pub struct Member {
+    pub uid: String,
+    pub qq: String,
+    pub card: String,
+    pub role: i64,
+    pub join_ts: i64,
+    pub last_ts: i64,
+}
+
+impl Member {
+    pub fn card_or_uid(&self) -> String {
+        if !self.card.is_empty() {
+            self.card.clone()
+        } else if !self.qq.is_empty() {
+            self.qq.clone()
+        } else {
+            self.uid.clone()
+        }
+    }
+}
+
+/// Load group members (uid, qq, card, role, join/last-speak timestamps).
+pub fn load_members(group_info: &Path, group_id: i64) -> Vec<Member> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        group_info,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return Vec::new();
+    };
+    let sql = "SELECT \"1000\",\"1002\",\"20002\",\"64002\",\"64007\",\"64008\" \
+               FROM group_member3 WHERE \"60001\"=?1 ORDER BY CAST(\"64008\" AS INTEGER) DESC";
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(mut rows) = stmt.query([group_id]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while let Ok(Some(r)) = rows.next() {
+        let uid = r
+            .get::<_, Option<String>>(0)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if uid.is_empty() {
+            continue;
+        }
+        out.push(Member {
+            uid,
+            qq: r
+                .get::<_, Option<String>>(1)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            card: r
+                .get::<_, Option<String>>(2)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            role: r
+                .get::<_, Option<String>>(3)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            join_ts: r.get::<_, Option<i64>>(4).ok().flatten().unwrap_or(0),
+            last_ts: r.get::<_, Option<i64>>(5).ok().flatten().unwrap_or(0),
+        });
+    }
+    out
 }

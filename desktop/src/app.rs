@@ -16,11 +16,12 @@ enum Evt {
     Log(String),
     Chats(Vec<Chat>),
     Prepared(PathBuf),
-    Loaded(Vec<Msg>, Stats),
+    Loaded(Vec<Msg>, Stats, Vec<dbmod::Member>),
     Key([u8; 16]),
     NtData(PathBuf),
     Exported(PathBuf),
     Err(String),
+    GlobalHits(Vec<dbmod::SearchHit>),
     Done,
 }
 
@@ -43,6 +44,14 @@ pub struct App {
     filter_dirty: bool,
     stats: Option<Stats>,
     plain: Option<PathBuf>,
+    members: Vec<dbmod::Member>,
+    member_filter: Option<String>,
+    member_search: String,
+    global_query: String,
+    global_hits: Vec<dbmod::SearchHit>,
+    searching: bool,
+    pending_focus: Option<(i64, i64)>,
+    auto_global: Option<String>,
     status: String,
     log: Vec<String>,
     busy: bool,
@@ -181,6 +190,14 @@ impl App {
             auto_day: std::env::var("QQNT_AUTO_DAY").ok(),
             stats: None,
             plain: None,
+            members: Vec::new(),
+            member_filter: None,
+            member_search: String::new(),
+            global_query: String::new(),
+            global_hits: Vec::new(),
+            searching: false,
+            pending_focus: None,
+            auto_global: std::env::var("QQNT_AUTO_GLOBAL").ok(),
             status: "就绪：确认数据目录后点击「准备数据」".into(),
             log: Vec::new(),
             busy: false,
@@ -240,8 +257,10 @@ impl App {
         let need = total
             .saturating_add(total / 10)
             .saturating_add(256 * 1024 * 1024);
-        if let Some(free) = dbmod::free_bytes(&work_dir_path(&self.work_dir)) {
-            if free < need {
+        let work_path = work_dir_path(&self.work_dir);
+        let reused = dbmod::plain_ready(&work_path).is_some();
+        if let Some(free) = dbmod::free_bytes(&work_path) {
+            if !reused && free < need {
                 self.status = format!(
                     "磁盘剩余 {}，按当前数据库大小（{}）预计需要约 {} 临时空间，请先清理磁盘",
                     crate::export::human_bytes(free),
@@ -340,7 +359,45 @@ impl App {
             match dbmod::load_messages(&plain, &chat, start_ts, &mut log) {
                 Ok(msgs) => {
                     let stats = Stats::from(&msgs);
-                    let _ = tx.send(Evt::Loaded(msgs, stats));
+                    let gi = plain.with_file_name("group_info.plain.db");
+                    let members = if matches!(chat.kind, dbmod::ChatKind::Group) {
+                        dbmod::load_members(&gi, chat.id)
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = tx.send(Evt::Loaded(msgs, stats, members));
+                }
+                Err(e) => {
+                    let _ = tx.send(Evt::Err(e));
+                }
+            }
+            let _ = tx.send(Evt::Done);
+        });
+    }
+
+    fn start_global_search(&mut self) {
+        if self.searching || self.busy {
+            return;
+        }
+        let Some(plain) = self.plain.clone() else {
+            self.status = "请先点击「准备数据」".into();
+            return;
+        };
+        let q = self.global_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.searching = true;
+        self.status = "全局搜索中…".into();
+        let chats = self.chats.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut log = |s: String| {
+                let _ = tx.send(Evt::Log(s));
+            };
+            match dbmod::search_messages(&plain, &chats, &q, 300, &mut log) {
+                Ok(hits) => {
+                    let _ = tx.send(Evt::GlobalHits(hits));
                 }
                 Err(e) => {
                     let _ = tx.send(Evt::Err(e));
@@ -529,14 +586,29 @@ impl App {
                         self.chats.len()
                     );
                 }
-                Evt::Loaded(msgs, stats) => {
+                Evt::Loaded(msgs, stats, members) => {
                     self.messages = msgs;
+                    self.members = members;
+                    if self.member_filter.is_some() {
+                        self.filter_dirty = true;
+                    }
                     self.search_text = self
                         .messages
                         .iter()
                         .map(|m| m.display_text().to_lowercase())
                         .collect();
                     self.stats = Some(stats);
+                    if let Some((ts, seq)) = self.pending_focus.take() {
+                        if let Some(pos) = self
+                            .messages
+                            .iter()
+                            .position(|m| m.ts == ts && m.seq == seq)
+                            .or_else(|| self.messages.iter().position(|m| m.ts == ts))
+                        {
+                            self.selected = Some(pos);
+                            self.scroll_to_row = Some(pos);
+                        }
+                    }
                     self.filter_dirty = true;
                     self.status = format!("已加载 {} 条消息", self.messages.len());
                 }
@@ -554,6 +626,12 @@ impl App {
                     };
                     self.push_log(format!("错误: {e}{hint}"));
                     self.status = format!("失败：{e}");
+                }
+                Evt::GlobalHits(hits) => {
+                    self.searching = false;
+                    self.global_hits = hits;
+                    self.status = format!("全局搜索：{} 条命中", self.global_hits.len());
+                    ctx.request_repaint();
                 }
                 Evt::Done => {
                     self.busy = false;
@@ -589,6 +667,11 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(i, m)| {
+                if let Some(f) = &self.member_filter {
+                    if m.uid != *f {
+                        return false;
+                    }
+                }
                 if let Some(e) = end_ts {
                     if m.ts >= e {
                         return false;
@@ -705,6 +788,10 @@ impl App {
                         egui::Sense::click(),
                     );
                     if resp.clicked() {
+                        if self.group_idx != Some(i) {
+                            self.member_filter = None;
+                            self.members.clear();
+                        }
                         self.group_idx = Some(i);
                         if let Some(c) = self.chats.get(i) {
                             state::remember_chat(chat_kind_tag(c), c.id);
@@ -893,7 +980,143 @@ impl App {
                     ui.label(format!("{}: {}", n, c));
                 }
             });
+            if !self.members.is_empty() {
+                let title = format!("{} ({})", tr(en, "群成员", "Members"), self.members.len());
+                let open_default = std::env::var("QQNT_AUTO_MEMBERS").is_ok();
+                egui::CollapsingHeader::new(title)
+                    .default_open(open_default)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.member_search)
+                                .hint_text(tr(en, "搜索成员", "search member"))
+                                .desired_width(f32::max(120.0, ui.available_width() - 8.0)),
+                        );
+                        let mut clicked: Option<String> = None;
+                        if let Some(f) = &self.member_filter {
+                            if ui
+                                .small_button(format!("{} ✕", tr(en, "清除筛选", "clear filter")))
+                                .clicked()
+                            {
+                                clicked = Some(String::new());
+                            }
+                            if let Some(m) = self.members.iter().find(|m| m.uid == *f) {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}: {}",
+                                        tr(en, "筛选", "filter"),
+                                        m.card_or_uid()
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        }
+                        let q = self.member_search.trim().to_lowercase();
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for m in &self.members {
+                                    let name = m.card_or_uid();
+                                    if !q.is_empty() && !name.to_lowercase().contains(&q) {
+                                        continue;
+                                    }
+                                    let mut label = String::new();
+                                    if m.role == 1 {
+                                        label.push_str("👑 ");
+                                    } else if m.role >= 2 {
+                                        label.push_str("⚙ ");
+                                    }
+                                    label.push_str(&name);
+                                    if !m.qq.is_empty() && m.qq != name {
+                                        label.push_str(&format!(" ({})", m.qq));
+                                    }
+                                    let sel = self.member_filter.as_deref() == Some(m.uid.as_str());
+                                    if ui.selectable_label(sel, label).clicked() {
+                                        clicked = if sel {
+                                            Some(String::new())
+                                        } else {
+                                            Some(m.uid.clone())
+                                        };
+                                    }
+                                }
+                            });
+                        if let Some(uid) = clicked {
+                            if uid.is_empty() {
+                                self.member_filter = None;
+                            } else {
+                                self.member_filter = Some(uid);
+                            }
+                            self.filter_dirty = true;
+                        }
+                    });
+            }
         }
+        ui.collapsing(tr(en, "全局搜索", "Search all chats"), |ui| {
+            let mut go = false;
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.global_query)
+                        .hint_text(tr(en, "关键词", "keyword"))
+                        .desired_width(f32::max(110.0, ui.available_width() - 56.0)),
+                );
+                if ui
+                    .add_enabled(!self.searching, egui::Button::new(tr(en, "搜索", "Go")))
+                    .clicked()
+                {
+                    go = true;
+                }
+            });
+            if self.searching {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr(en, "搜索中…", "searching…"));
+                });
+            }
+            let mut open_hit: Option<usize> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("global-hits")
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    for (i, h) in self.global_hits.iter().enumerate() {
+                        let day = chrono::DateTime::from_timestamp(h.ts, 0)
+                            .map(|d| {
+                                d.with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d")
+                                    .to_string()
+                            })
+                            .unwrap_or_default();
+                        let snippet: String = h.text.chars().take(48).collect();
+                        let label = format!("{} · {} · {}\n{}", h.chat.name, day, h.who, snippet);
+                        if ui.selectable_label(false, label).clicked() {
+                            open_hit = Some(i);
+                        }
+                    }
+                });
+            if let Some(i) = open_hit {
+                if let Some(h) = self.global_hits.get(i).cloned() {
+                    if let Some(pos) = self
+                        .chats
+                        .iter()
+                        .position(|c| c.id == h.chat.id && c.kind == h.chat.kind)
+                    {
+                        self.group_idx = Some(pos);
+                        self.member_filter = None;
+                        self.start_date = chrono::DateTime::from_timestamp(h.ts, 0)
+                            .map(|d| {
+                                d.with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| self.start_date.clone());
+                        self.pending_focus = Some((h.ts, h.seq));
+                        self.start_load();
+                    }
+                }
+            }
+            if go {
+                self.start_global_search();
+            }
+        });
         ui.separator();
         ui.label(tr(en, "导出目录:", "Export to:"));
         ui.add(
@@ -960,6 +1183,12 @@ impl App {
 
     fn central(&mut self, ui: &mut egui::Ui) {
         if !self.messages.is_empty() {
+            if let Some(q) = self.auto_global.take() {
+                if !self.searching {
+                    self.global_query = q;
+                    self.start_global_search();
+                }
+            }
             if let Some(day) = self.auto_day.take() {
                 self.jump_to_day(&day);
             }
@@ -1338,14 +1567,18 @@ fn load_animation(
         .to_ascii_lowercase();
     let frames: Vec<image::Frame> = match ext.as_str() {
         "gif" => {
-            let Ok(f) = std::fs::File::open(path) else { return };
+            let Ok(f) = std::fs::File::open(path) else {
+                return;
+            };
             let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)) else {
                 return;
             };
             dec.into_frames().collect_frames().unwrap_or_default()
         }
         "webp" => {
-            let Ok(f) = std::fs::File::open(path) else { return };
+            let Ok(f) = std::fs::File::open(path) else {
+                return;
+            };
             let Ok(dec) = image::codecs::webp::WebPDecoder::new(std::io::BufReader::new(f)) else {
                 return;
             };
@@ -1621,30 +1854,21 @@ impl App {
                         .as_ref()
                         .map(std::path::PathBuf::from)
                         .filter(|p| p.is_file())
-                        .or_else(|| {
-                            p.md5
-                                .as_ref()
-                                .and_then(|m| self.media.as_ref()?.resolve(m))
-                        });
+                        .or_else(|| p.md5.as_ref().and_then(|m| self.media.as_ref()?.resolve(m)));
                     if let (Some(vid), Some(md5)) = (vid, p.md5.clone().or(p.name.clone())) {
                         if let Some(thumb) = video_thumbnail(&vid, &md5) {
                             if let Ok(im) = image::open(&thumb) {
                                 let im = im.thumbnail(480, 320);
                                 let rgba = im.to_rgba8();
                                 let size = [rgba.width() as usize, rgba.height() as usize];
-                                let color = egui::ColorImage::from_rgba_unmultiplied(
-                                    size,
-                                    rgba.as_raw(),
-                                );
+                                let color =
+                                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
                                 let tex = ui.ctx().load_texture(
                                     format!("vthumb:{}", thumb.display()),
                                     color,
                                     Default::default(),
                                 );
-                                ui.image(egui::load::SizedTexture::new(
-                                    tex.id(),
-                                    tex.size_vec2(),
-                                ));
+                                ui.image(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()));
                                 shown = true;
                             }
                         }
@@ -1871,9 +2095,10 @@ impl App {
                         v.frame_idx = (v.frame_idx + 1) % v.frames.len();
                         v.frame_at = now - elapsed;
                     }
-                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(
-                        (v.frames[v.frame_idx].1.max(0.02) as f64 - elapsed).max(0.0) as f32,
-                    ));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs_f32(
+                            (v.frames[v.frame_idx].1.max(0.02) as f64 - elapsed).max(0.0) as f32,
+                        ));
                     let tex = &v.frames[v.frame_idx].0;
                     let size = tex.size_vec2();
                     let orig = egui::Vec2::new(size.x, size.y);

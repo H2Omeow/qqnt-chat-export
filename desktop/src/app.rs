@@ -22,7 +22,40 @@ enum Evt {
     Exported(PathBuf),
     Err(String),
     GlobalHits(Vec<dbmod::SearchHit>),
+    Update(String),
     Done,
+}
+
+/// Ask the GitHub releases API (via curl, no extra crate) for the newest tag.
+/// Silent on any failure: offline users must not be bothered.
+fn check_latest_version(current: &str) -> Option<String> {
+    let out = std::process::Command::new("curl")
+        .args([
+            "--silent",
+            "--max-time",
+            "6",
+            "-H",
+            "User-Agent: qqnt-desktop",
+            "https://api.github.com/repos/H2Omeow/qqnt-chat-export/releases/latest",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let tag = v.get("tag_name")?.as_str()?.trim_start_matches('v');
+    let num = |s: &str| -> Vec<u64> {
+        s.split('.')
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    if num(tag) > num(current) {
+        Some(tag.to_string())
+    } else {
+        None
+    }
 }
 
 pub struct App {
@@ -85,6 +118,11 @@ pub struct App {
     cleanup_on_exit: bool,
     demo: bool,
     cand_pos: usize,
+    accounts: Vec<PathBuf>,
+    latest: Option<String>,
+    wordcloud_open: bool,
+    cloud_pending: bool,
+    cloud: Vec<crate::analysis::Placed>,
     /// Row index inside `filtered` to scroll to on the next frame.
     scroll_to_row: Option<usize>,
     /// Message index to select after the next filter run.
@@ -173,6 +211,11 @@ impl App {
         let mut app = Self {
             demo,
             cand_pos: 0,
+            accounts: dbmod::candidate_dirs(),
+            latest: None,
+            wordcloud_open: false,
+            cloud_pending: false,
+            cloud: Vec::new(),
             scroll_to_row: None,
             pending_jump: None,
             match_pos: 0,
@@ -248,6 +291,18 @@ impl App {
             app.apply_filter();
             app.stats = Some(Stats::from(&app.messages));
             app.log.push("demo mode: synthetic chats loaded".into());
+        }
+        if (demo || !demo) && std::env::var("QQNT_AUTO_CLOUD").is_ok() && !app.messages.is_empty() {
+            app.build_cloud();
+            app.wordcloud_open = true;
+        }
+        if !demo {
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                if let Some(latest) = check_latest_version(env!("CARGO_PKG_VERSION")) {
+                    let _ = tx.send(Evt::Update(latest));
+                }
+            });
         }
         app
     }
@@ -682,6 +737,14 @@ impl App {
                     self.status = format!("全局搜索：{} 条命中", self.global_hits.len());
                     ctx.request_repaint();
                 }
+                Evt::Update(v) => {
+                    self.latest = Some(v.clone());
+                    self.push_log(format!(
+                        "发现新版本 v{}（当前 v{}）",
+                        v,
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                }
                 Evt::Done => {
                     self.busy = false;
                     if self.auto_load && self.plain.is_some() && self.group_idx.is_some() {
@@ -803,6 +866,38 @@ impl App {
             {
                 self.settings_open = !self.settings_open;
             }
+            if self.accounts.len() > 1 {
+                let cur = std::path::PathBuf::from(&self.db_dir);
+                let label = cur
+                    .file_name()
+                    .map(|s| {
+                        s.to_string_lossy()
+                            .trim_start_matches("nt_qq_")
+                            .chars()
+                            .take(10)
+                            .collect::<String>()
+                    })
+                    .unwrap_or_else(|| tr(en, "账号", "account").to_string());
+                egui::ComboBox::from_id_salt("account-picker")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        let mut pick: Option<(usize, String)> = None;
+                        for (i, dir) in self.accounts.iter().enumerate() {
+                            let short = dir
+                                .file_name()
+                                .map(|s| s.to_string_lossy().chars().take(18).collect::<String>())
+                                .unwrap_or_default();
+                            if ui.selectable_label(cur == *dir, short).clicked() {
+                                pick = Some((i, dir.display().to_string()));
+                            }
+                        }
+                        if let Some((i, path)) = pick {
+                            self.cand_pos = i;
+                            self.db_dir = path.clone();
+                            self.push_log(format!("切换到账号目录: {}", path));
+                        }
+                    });
+            }
             ui.label(tr(en, "数据目录:", "DB dir:"));
             ui.add(egui::TextEdit::singleline(&mut self.db_dir).desired_width(
                 if ui.available_width() > 640.0 {
@@ -825,6 +920,24 @@ impl App {
                 ui.spinner();
             }
         });
+        if let Some(latest) = self.latest.clone() {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 200, 255),
+                    format!(
+                        "{} v{} → v{}",
+                        tr(en, "有新版本", "New release"),
+                        env!("CARGO_PKG_VERSION"),
+                        latest
+                    ),
+                );
+                if ui.link(tr(en, "下载", "Download")).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                        "https://github.com/H2Omeow/qqnt-chat-export/releases/latest",
+                    ));
+                }
+            });
+        }
         ui.add_space(4.0);
     }
 
@@ -1112,6 +1225,17 @@ impl App {
                     ui.label(format!("{}: {}", k, c));
                 }
             });
+            if ui
+                .button(tr(en, "词云", "Word cloud"))
+                .on_hover_text(tr(
+                    en,
+                    "把当前筛选结果里的高频词排成词云，可导出 SVG",
+                    "Show frequent words from the current filter as a word cloud (SVG export)",
+                ))
+                .clicked()
+            {
+                self.cloud_pending = true;
+            }
             ui.collapsing(tr(en, "发言排行", "Top senders"), |ui| {
                 for (n, c) in &stats.top {
                     ui.label(format!("{}: {}", n, c));
@@ -2179,6 +2303,72 @@ impl App {
     }
 
     /// Draw the full-screen image viewer window (called once per frame).
+    /// Collect the currently visible message texts and lay out a word cloud.
+    fn build_cloud(&mut self) {
+        let texts: Vec<String> = if self.filtered.is_empty() {
+            self.messages.iter().map(|m| m.display_text()).collect()
+        } else {
+            self.filtered
+                .iter()
+                .filter_map(|i| self.messages.get(*i))
+                .map(|m| m.display_text())
+                .collect()
+        };
+        let min_count = if self.demo { 1 } else { 3 };
+        let words = crate::analysis::tokenize_min(texts.into_iter(), min_count);
+        self.cloud = crate::analysis::layout(&words, 820.0, 480.0);
+        self.push_log(format!("词云: {} 个词", self.cloud.len()));
+    }
+
+    fn wordcloud_ui(&mut self, ctx: &egui::Context) {
+        if !self.wordcloud_open {
+            return;
+        }
+        let en = self.lang_en;
+        let mut open = self.wordcloud_open;
+        egui::Window::new(tr(en, "词云", "Word cloud"))
+            .id(egui::Id::new("qqnt-wordcloud"))
+            .open(&mut open)
+            .default_size([860.0, 560.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button(tr(en, "重新生成", "Regenerate")).clicked() {
+                        self.build_cloud();
+                    }
+                    if ui.button(tr(en, "导出 SVG", "Export SVG")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name("wordcloud.svg")
+                            .add_filter("SVG", &["svg"])
+                            .save_file()
+                        {
+                            let svg = crate::analysis::to_svg(&self.cloud, 820.0, 480.0);
+                            if let Err(e) = std::fs::write(&path, svg) {
+                                self.push_log(format!("写 SVG 失败: {e}"));
+                            } else {
+                                self.push_log(format!("已导出词云: {}", path.display()));
+                            }
+                        }
+                    }
+                    ui.label(format!("{} {}", self.cloud.len(), tr(en, "词", "words")));
+                });
+                ui.separator();
+                let (resp, painter) =
+                    ui.allocate_painter(egui::vec2(820.0, 480.0), egui::Sense::hover());
+                painter.rect_filled(resp.rect, 6.0, egui::Color32::from_rgb(24, 24, 24));
+                let origin = resp.rect.min;
+                for p in &self.cloud {
+                    painter.text(
+                        origin + egui::vec2(p.x, p.y),
+                        egui::Align2::CENTER_CENTER,
+                        &p.text,
+                        egui::FontId::proportional(p.size),
+                        egui::Color32::from_rgb(p.color[0], p.color[1], p.color[2]),
+                    );
+                }
+            });
+        self.wordcloud_open = open;
+    }
+
     fn viewer_ui(&mut self, ctx: &egui::Context) {
         let en = self.lang_en;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2349,6 +2539,32 @@ struct ImageViewer {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(f) = dropped.first() {
+            if let Some(path) = f.path.clone() {
+                let target = if path.is_dir() && path.join("nt_db").is_dir() {
+                    Some(path.join("nt_db"))
+                } else if path.is_dir() && path.file_name().map(|n| n == "nt_db").unwrap_or(false) {
+                    Some(path.clone())
+                } else if path.is_file()
+                    && path
+                        .parent()
+                        .map(|p| p.file_name().map(|n| n == "nt_db").unwrap_or(false))
+                        .unwrap_or(false)
+                {
+                    path.parent().map(|p| p.to_path_buf())
+                } else {
+                    None
+                };
+                match target {
+                    Some(dir) => {
+                        self.db_dir = dir.display().to_string();
+                        self.push_log(format!("拖入数据目录: {}", self.db_dir));
+                    }
+                    None => self.push_log("拖入的路径不是 QQ 的 nt_db 目录".into()),
+                }
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.cleanup_on_exit {
             let freed = self.cleanup_temps();
             self.push_log(format!(
@@ -2466,7 +2682,13 @@ impl eframe::App for App {
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        if self.cloud_pending {
+            self.cloud_pending = false;
+            self.build_cloud();
+            self.wordcloud_open = true;
+        }
         self.viewer_ui(ctx);
+        self.wordcloud_ui(ctx);
     }
 }
 
@@ -2754,6 +2976,24 @@ fn demo_data() -> (Vec<Chat>, Vec<Msg>) {
         text(t(day1, 0, 32), 1, "我", "来了，开房吧"),
         text(t(day1, 21, 10), 0, "示例群友·阿狸", "今天这把打得漂亮"),
         text(t(day1, 21, 12), 1, "我", "明天继续"),
+        text(
+            t(day1, 21, 20),
+            0,
+            "示例群友·小明",
+            "卫戍协议今晚终于过了，卫戍协议真好玩",
+        ),
+        text(
+            t(day1, 21, 22),
+            0,
+            "示例群友·阿狸",
+            "卫戍协议真的上头，明天继续卫戍协议",
+        ),
+        text(
+            t(day1, 21, 26),
+            1,
+            "我",
+            "卫戍协议打得我头大，卫戍协议明天再说",
+        ),
     ];
     let chats = vec![
         dbmod::Chat {

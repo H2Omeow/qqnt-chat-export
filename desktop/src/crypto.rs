@@ -13,7 +13,7 @@ use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha1::Sha1;
-use sha2::Sha512;
+use sha2::{Sha256, Sha512};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use subtle::ConstantTimeEq;
@@ -29,9 +29,29 @@ pub struct Keys {
     pub mac: [u8; 32],
 }
 
+/// Cipher parameters that may differ between QQNT versions.
+#[derive(Clone, Copy, Debug)]
+pub struct Params {
+    pub kdf_iter: u32,
+    pub sha256_hmac: bool,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            kdf_iter: 4000,
+            sha256_hmac: false,
+        }
+    }
+}
+
 pub fn derive_keys(pass: &[u8], salt: &[u8]) -> Keys {
+    derive_keys_with(pass, salt, 4000)
+}
+
+pub fn derive_keys_with(pass: &[u8], salt: &[u8], kdf_iter: u32) -> Keys {
     let mut enc = [0u8; 32];
-    pbkdf2_hmac::<Sha512>(pass, salt, 4000, &mut enc);
+    pbkdf2_hmac::<Sha512>(pass, salt, kdf_iter, &mut enc);
     let mut salt2 = salt.to_vec();
     for b in salt2.iter_mut() {
         *b ^= 0x3a;
@@ -43,16 +63,32 @@ pub fn derive_keys(pass: &[u8], salt: &[u8]) -> Keys {
 
 /// Decrypt one 4096-byte page. `pgno` is the 1-based page number.
 pub fn decrypt_page(page: &[u8], pgno: u32, keys: &Keys) -> Result<Vec<u8>, String> {
+    decrypt_page_with(page, pgno, keys, Params::default())
+}
+
+pub fn decrypt_page_with(
+    page: &[u8],
+    pgno: u32,
+    keys: &Keys,
+    params: Params,
+) -> Result<Vec<u8>, String> {
     if page.len() != PAGE {
         return Err(format!("page {}: bad length {}", pgno, page.len()));
     }
     let header = if pgno == 1 { 16 } else { 0 };
 
-    let mut mac = Hmac::<Sha1>::new_from_slice(&keys.mac).map_err(|e| e.to_string())?;
-    mac.update(&page[header..IV_END]);
-    mac.update(&pgno.to_le_bytes());
-    let calc = mac.finalize().into_bytes();
-    let stored = &page[IV_END..MAC_END];
+    let mac_end = if params.sha256_hmac { PAGE } else { MAC_END };
+    let (calc, stored): (Vec<u8>, &[u8]) = if params.sha256_hmac {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&keys.mac).map_err(|e| e.to_string())?;
+        mac.update(&page[header..IV_END]);
+        mac.update(&pgno.to_le_bytes());
+        (mac.finalize().into_bytes().to_vec(), &page[IV_END..mac_end])
+    } else {
+        let mut mac = Hmac::<Sha1>::new_from_slice(&keys.mac).map_err(|e| e.to_string())?;
+        mac.update(&page[header..IV_END]);
+        mac.update(&pgno.to_le_bytes());
+        (mac.finalize().into_bytes().to_vec(), &page[IV_END..mac_end])
+    };
     if !bool::from(calc.as_slice().ct_eq(stored)) {
         return Err(format!("page {}: hmac check failed", pgno));
     }
@@ -93,11 +129,35 @@ pub fn read_salt(path: &Path) -> Result<[u8; 16], String> {
     Ok(salt)
 }
 
+/// Probe the first page of a decrypted-header database with the known key and
+/// return the parameter set that verifies (self-detection for other QQ builds).
+pub fn detect_params(db_bytes: &[u8], pass: &[u8]) -> Option<Params> {
+    if db_bytes.len() < PAGE {
+        return None;
+    }
+    let salt = &db_bytes[..16];
+    let page = &db_bytes[..PAGE];
+    for kdf_iter in [4000u32, 64000, 256000] {
+        for sha256_hmac in [false, true] {
+            let params = Params {
+                kdf_iter,
+                sha256_hmac,
+            };
+            let keys = derive_keys_with(pass, salt, kdf_iter);
+            if decrypt_page_with(page, 1, &keys, params).is_ok() {
+                return Some(params);
+            }
+        }
+    }
+    None
+}
+
 /// Decrypt a whole stripped SQLCipher database into a plain SQLite file.
 pub fn decrypt_db(
     src: &Path,
     dst: &Path,
     pass: &[u8],
+    params: Params,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(u64, u64), String> {
     let total = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
@@ -109,7 +169,7 @@ pub fn decrypt_db(
     }
     let pages = total / PAGE as u64;
     let salt = read_salt(src)?;
-    let keys = derive_keys(pass, &salt);
+    let keys = derive_keys_with(pass, &salt, params.kdf_iter);
 
     let mut input = std::io::BufReader::with_capacity(
         8 << 20,
@@ -254,6 +314,7 @@ pub fn decrypt_db_with_wal(
     dst: &Path,
     header_len: usize,
     pass: &[u8],
+    params: Params,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(u64, u64), String> {
     let (mut frames, db_size) = wal_pages(wal_path)?;
@@ -273,7 +334,7 @@ pub fn decrypt_db_with_wal(
             .map_err(|e| e.to_string())?;
         f.read_exact(&mut salt).map_err(|e| e.to_string())?;
     }
-    let keys = derive_keys(pass, &salt);
+    let keys = derive_keys_with(pass, &salt, params.kdf_iter);
 
     let mut input = std::io::BufReader::with_capacity(
         8 << 20,
@@ -301,7 +362,7 @@ pub fn decrypt_db_with_wal(
         if page.iter().all(|&b| b == 0) {
             out.write_all(&zeros).map_err(|e| e.to_string())?;
         } else {
-            match decrypt_page(page, pgno, &keys) {
+            match decrypt_page_with(page, pgno, &keys, params) {
                 Ok(plain) => out.write_all(&plain).map_err(|e| e.to_string())?,
                 Err(e) => {
                     bad += 1;
@@ -450,9 +511,16 @@ mod tests {
         if std::fs::metadata(&out_path).is_ok() {
             std::fs::remove_file(&out_path).unwrap();
         }
-        let (pages, bad) =
-            decrypt_db_with_wal(&db_path, &wal_path, &out_path, 1024, pass, &mut |_, _| {})
-                .unwrap();
+        let (pages, bad) = decrypt_db_with_wal(
+            &db_path,
+            &wal_path,
+            &out_path,
+            1024,
+            pass,
+            Params::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
         assert_eq!((pages, bad), (4, 0));
         let plain = std::fs::read(&out_path).unwrap();
         assert_eq!(plain.len(), 4 * PAGE);
@@ -463,6 +531,20 @@ mod tests {
         for p in [&db_path, &wal_path, &out_path] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn detect_params_finds_default_layout() {
+        let pass = b"abcdefgh12345678";
+        let salt = [9u8; 16];
+        let keys = derive_keys(pass, &salt);
+        let mut plain = vec![0u8; PAGE];
+        plain[..16].copy_from_slice(b"SQLite format 3\0");
+        let page = encrypt_page(&plain, 1, &keys, &[1u8; 16], &salt);
+        let params = detect_params(&page, pass).expect("default params detected");
+        assert_eq!(params.kdf_iter, 4000);
+        assert!(!params.sha256_hmac);
+        assert!(detect_params(&page, b"wrong-password!!").is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! qqnt-desktop: cross-platform GUI/CLI for reading LinuxQQ / QQNT chat history
 //! from the local SQLCipher databases, without modifying QQ.
 
+mod analysis;
 mod app;
 mod crypto;
 mod dbmod;
@@ -189,6 +190,105 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             println!("{:>12}  {}", c.id, c.label());
         }
         return Ok(());
+    }
+
+    let multi = args
+        .iter()
+        .any(|a| a == "--all-groups" || a == "--all-friends" || a == "--chats");
+    if multi {
+        let mut picked: Vec<(dbmod::ChatKind, i64, String)> = Vec::new();
+        if args.iter().any(|a| a == "--all-groups") {
+            picked.extend(
+                chats
+                    .iter()
+                    .filter(|c| c.kind == dbmod::ChatKind::Group)
+                    .map(|c| (c.kind, c.id, c.name.clone())),
+            );
+        }
+        if args.iter().any(|a| a == "--all-friends") {
+            picked.extend(
+                chats
+                    .iter()
+                    .filter(|c| c.kind == dbmod::ChatKind::Friend)
+                    .map(|c| (c.kind, c.id, c.name.clone())),
+            );
+        }
+        if let Some(list) = arg_value(args, "--chats") {
+            for part in list.split(',') {
+                if let Ok(id) = part.trim().parse::<i64>() {
+                    if let Some(c) = chats.iter().find(|c| c.id == id) {
+                        picked.push((c.kind, c.id, c.name.clone()));
+                    } else {
+                        log(format!("skip unknown chat id {}", id));
+                    }
+                }
+            }
+        }
+        if picked.is_empty() {
+            return Err("no chats selected for the batch export".into());
+        }
+        // Forward every non-targeting flag to the child process.
+        let mut passthrough: Vec<String> = Vec::new();
+        let mut i = 0;
+        let skip_value_next = |flag: &str| {
+            matches!(
+                flag,
+                "--chats" | "--group" | "--friend" | "--chat" | "--out"
+            )
+        };
+        while i < args.len() {
+            let a = &args[i];
+            if a == "--all-groups" || a == "--all-friends" {
+                i += 1;
+                continue;
+            }
+            if skip_value_next(a) {
+                i += 2;
+                continue;
+            }
+            passthrough.push(a.clone());
+            i += 1;
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut ok = 0usize;
+        let total_picked = picked.len();
+        for (kind, id, name) in &picked {
+            let dest = out_dir.join(format!(
+                "{}-{}_{}",
+                match kind {
+                    dbmod::ChatKind::Group => "group",
+                    dbmod::ChatKind::Friend => "friend",
+                },
+                id,
+                sanitize(name)
+            ));
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(&passthrough);
+            cmd.arg(match kind {
+                dbmod::ChatKind::Group => "--group",
+                dbmod::ChatKind::Friend => "--friend",
+            });
+            cmd.arg(id.to_string());
+            cmd.arg("--out").arg(&dest);
+            log(format!(
+                "[batch] exporting {name} ({id}) -> {}",
+                dest.display()
+            ));
+            match cmd.status() {
+                Ok(st) if st.success() => ok += 1,
+                Ok(st) => log(format!("[batch] {name} failed with {st}")),
+                Err(e) => log(format!("[batch] {name} could not start: {e}")),
+            }
+        }
+        log(format!(
+            "batch done: {ok}/{total_picked} chats exported into {}",
+            out_dir.display()
+        ));
+        return if ok == total_picked {
+            Ok(())
+        } else {
+            Err(format!("{}/{} chats exported", ok, total_picked))
+        };
     }
 
     let want = |flag: &str| -> Option<i64> {
@@ -404,7 +504,11 @@ fn run_probe(settings: &std::path::Path, key_file: Option<PathBuf>) -> Result<()
         }
     };
     let plain = tmp.join("settings.plain.db");
-    let (pages, bad) = crypto::decrypt_db(&clear, &plain, &key, &mut |_, _| {})?;
+    let params = std::fs::read(&clear)
+        .ok()
+        .and_then(|bytes| crypto::detect_params(&bytes, &key))
+        .unwrap_or_default();
+    let (pages, bad) = crypto::decrypt_db(&clear, &plain, &key, params, &mut |_, _| {})?;
     let conn = rusqlite::Connection::open_with_flags(
         &plain,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,

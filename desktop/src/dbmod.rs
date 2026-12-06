@@ -242,6 +242,21 @@ pub fn decrypt_direct(
     log: &mut dyn FnMut(String),
 ) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
+    // Detect the page-crypto parameters (kdf_iter / HMAC algorithm) on the
+    // settings database, so other QQ builds still decrypt.
+    let mut params = crypto::Params::default();
+    if let Ok(settings) = std::fs::read(work.join("settings.clear.db")) {
+        if let Some(p) = crypto::detect_params(&settings, pass) {
+            params = p;
+            if p.kdf_iter != 4000 || p.sha256_hmac {
+                log(format!(
+                    "detected cipher params: kdf_iter={} hmac={}",
+                    p.kdf_iter,
+                    if p.sha256_hmac { "sha256" } else { "sha1" }
+                ));
+            }
+        }
+    }
     let guard = QqPause::new();
     std::thread::sleep(std::time::Duration::from_millis(120));
     let mut outs: Vec<PathBuf> = Vec::new();
@@ -291,8 +306,15 @@ pub fn decrypt_direct(
                 log(format!("decrypting {}: {}/{} pages", label, done, all));
             }
         };
-        let (pages, bad) =
-            crypto::decrypt_db_with_wal(&src, &wal, &dst, NT_HEADER as usize, pass, &mut cb)?;
+        let (pages, bad) = crypto::decrypt_db_with_wal(
+            &src,
+            &wal,
+            &dst,
+            NT_HEADER as usize,
+            pass,
+            params,
+            &mut cb,
+        )?;
         let bytes = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
         log(format!(
             "decrypted {} ({} pages, {} bad, {} in {:.1}s)",

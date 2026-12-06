@@ -471,3 +471,96 @@ mod tests {
         assert_eq!(s.top[0], ("a".to_string(), 2));
     }
 }
+
+/// Human-readable lines for forwarded-message parts: old template XML
+/// (`<title>name: text</title>`) or the JSON prompt format.
+pub fn forward_lines(p: &Part) -> Vec<String> {
+    let mut out = Vec::new();
+    match p.kind.as_str() {
+        "forward" => {
+            if let Some(raw) = &p.raw {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) {
+                    if let Some(t) = v["prompt"].as_str() {
+                        out.push(t.to_string());
+                    }
+                    if let Some(msgs) = v["messages"].as_array() {
+                        for m in msgs {
+                            let who = m["40090"]
+                                .as_str()
+                                .or_else(|| m["40093"].as_str())
+                                .unwrap_or("?");
+                            let mut body = String::new();
+                            match &m["40800"] {
+                                serde_json::Value::Array(items) => {
+                                    for it in items {
+                                        if let Some(t) = it["45101"].as_str() {
+                                            body.push_str(t);
+                                        }
+                                    }
+                                }
+                                serde_json::Value::String(s) => body.push_str(s),
+                                _ => {}
+                            }
+                            if !body.is_empty() {
+                                out.push(format!("{who}: {body}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "forward_old" => {
+            let text = String::from_utf8_lossy(&p.raw.clone().unwrap_or_default()).to_string();
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("<title") {
+                let after = &rest[start..];
+                let Some(gt) = after.find('>') else { break };
+                let body = &after[gt + 1..];
+                let Some(end) = body.find("</title>") else {
+                    break;
+                };
+                let line = html_unescape(&body[..end]);
+                rest = &body[end + 8..];
+                let t = line.trim();
+                if t.is_empty()
+                    || t.ends_with("聊天记录")
+                    || (t.contains("条转发消息") && t.starts_with("查看"))
+                {
+                    continue;
+                }
+                out.push(t.to_string());
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn html_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    #[test]
+    fn parses_old_forward_xml_titles() {
+        let xml = r##"<?xml version='1.0'?><msg serviceID="35"><item><title color="#000" size="34">群聊的聊天记录</title><title color="#777" size="26">安芷: 你们说</title><title color="#777" size="26">安芷: A &amp; B</title><summary color="#808">查看8条转发消息</summary></item></msg>"##;
+        let p = Part {
+            kind: "forward_old".into(),
+            text: "[转发]".into(),
+            md5: None,
+            name: None,
+            local: None,
+            rel: None,
+            raw: Some(xml.as_bytes().to_vec()),
+        };
+        let lines = forward_lines(&p);
+        assert_eq!(lines, vec!["安芷: 你们说", "安芷: A & B"]);
+    }
+}

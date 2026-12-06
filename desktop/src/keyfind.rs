@@ -57,6 +57,28 @@ pub fn collect_candidates(buf: &[u8], out: &mut HashSet<[u8; 16]>) {
     }
 }
 
+/// Runs that are exactly 16 printable chars (the real key shape); far fewer
+/// candidates than sliding windows, and enough on most clients.
+pub fn collect_candidates_exact(buf: &[u8], out: &mut HashSet<[u8; 16]>) {
+    let mut i = 0usize;
+    while i < buf.len() {
+        if (0x21..=0x7e).contains(&buf[i]) {
+            let start = i;
+            while i < buf.len() && (0x21..=0x7e).contains(&buf[i]) {
+                i += 1;
+            }
+            if i - start == MIN_LEN {
+                let w = &buf[start..i];
+                if class_count(w) >= 3 {
+                    out.insert(w.try_into().unwrap());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 fn load_verify_target(settings_clear: &Path) -> Result<([u8; 16], Vec<u8>), String> {
     let data = std::fs::read(settings_clear)
         .map_err(|e| format!("read {}: {}", settings_clear.display(), e))?;
@@ -64,7 +86,9 @@ fn load_verify_target(settings_clear: &Path) -> Result<([u8; 16], Vec<u8>), Stri
         return Err("settings.db is too small".into());
     }
     let salt: [u8; 16] = data[..16].try_into().unwrap();
-    Ok((salt, data[16..16 + crypto::PAGE].to_vec()))
+    // Page 1 starts at offset 0 of the stripped file (the 16-byte salt is
+    // part of page 1); pass the whole first page, not a shifted window.
+    Ok((salt, data[..crypto::PAGE].to_vec()))
 }
 
 fn verify(
@@ -77,30 +101,70 @@ fn verify(
         return None;
     }
     let total = candidates.len();
-    log(format!("verifying {} candidates...", total));
-    let found = candidates
-        .into_par_iter()
-        .find_any(|c| crypto::verify_key(&salt, page1, c));
-    if found.is_some() {
-        log(format!("key found after scanning {} candidates", total));
+    let cands: Vec<[u8; 16]> = candidates.into_iter().collect();
+    let chunk = 200_000usize;
+    let mut done = 0usize;
+    while done < total {
+        let end = (done + chunk).min(total);
+        log(format!(
+            "verifying {}/{} candidates ({} left)",
+            done,
+            total,
+            total - done
+        ));
+        if let Some(k) = cands[done..end]
+            .par_iter()
+            .find_any(|c| crypto::verify_key(&salt, page1, &c[..]))
+        {
+            log("key found!".into());
+            return Some(*k);
+        }
+        done = end;
     }
-    found
+    log(format!("checked {} candidates, none matched", total));
+    None
 }
 
 // ------------------------------------------------------------------- Linux
 
 #[cfg(target_os = "linux")]
-pub fn scan_processes(log: &mut dyn FnMut(String)) -> HashSet<[u8; 16]> {
+pub fn scan_processes(log: &mut dyn FnMut(String), exact: bool) -> HashSet<[u8; 16]> {
     let mut pids: Vec<u32> = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.flatten() {
             if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() {
                 let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
-                if comm.trim() == "qq" {
-                    pids.push(pid);
+                if comm.trim() != "qq" {
+                    continue;
                 }
+                let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let cmd = String::from_utf8_lossy(&cmd);
+                if cmd.contains("--type=") || cmd.contains("crashpad") || cmd.contains("zygote") {
+                    continue;
+                }
+                pids.push(pid);
             }
         }
+    }
+    let mut main: Vec<u32> = Vec::new();
+    let mut others: Vec<u32> = Vec::new();
+    for pid in pids {
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        if maps.contains("nt_qq") || maps.contains("nt_db") {
+            main.push(pid);
+        } else {
+            others.push(pid);
+        }
+    }
+    let mut pids = main;
+    if pids.is_empty() {
+        log("no qq process with nt_db mapped; falling back to all qq processes".into());
+        pids = others;
+    } else {
+        log(format!(
+            "main QQ pid(s) with database mapped: {pids:?} (skipped {} helper(s))",
+            others.len()
+        ));
     }
     log(format!(
         "scanning memory of {} qq process(es) {:?}",
@@ -164,7 +228,11 @@ pub fn scan_processes(log: &mut dyn FnMut(String)) -> HashSet<[u8; 16]> {
                 match f.read(&mut chunk[..want]) {
                     Ok(0) => break,
                     Ok(n) => {
-                        collect_candidates(&chunk[..n], &mut set);
+                        if exact {
+                            collect_candidates_exact(&chunk[..n], &mut set);
+                        } else {
+                            collect_candidates(&chunk[..n], &mut set);
+                        }
                         offset += n as u64;
                     }
                     Err(_) => {
@@ -189,7 +257,7 @@ pub fn scan_processes(log: &mut dyn FnMut(String)) -> HashSet<[u8; 16]> {
 // ----------------------------------------------------------------- Windows
 
 #[cfg(windows)]
-pub fn scan_processes(log: &mut dyn FnMut(String)) -> HashSet<[u8; 16]> {
+pub fn scan_processes(log: &mut dyn FnMut(String), exact: bool) -> HashSet<[u8; 16]> {
     let mut set = HashSet::new();
     let Ok(snap) = (unsafe {
         windows::Win32::System::Diagnostics::ToolHelp::CreateToolhelp32Snapshot(
@@ -219,7 +287,11 @@ pub fn scan_processes(log: &mut dyn FnMut(String)) -> HashSet<[u8; 16]> {
                             break;
                         }
                         if let Some(buf) = windows_read(entry.th32ProcessID, addr, size) {
-                            collect_candidates(&buf, &mut set);
+                            if exact {
+                                collect_candidates_exact(&buf, &mut set);
+                            } else {
+                                collect_candidates(&buf, &mut set);
+                            }
                         }
                     }
                 }
@@ -318,10 +390,16 @@ fn windows_read(pid: u32, addr: usize, size: usize) -> Option<Vec<u8>> {
 
 pub fn extract_key(settings_clear: &Path, log: &mut dyn FnMut(String)) -> Result<[u8; 16], String> {
     let (salt, page1) = load_verify_target(settings_clear)?;
-    let candidates = scan_processes(log);
-    log(format!("{} candidate keys", candidates.len()));
-    let mut log2 = |s: String| log(s);
-    verify(candidates, salt, &page1, &mut log2).ok_or_else(|| {
+    log("pass 1/2: exact 16-character strings in main QQ process".into());
+    let exact = scan_processes(log, true);
+    log(format!("{} exact-length candidate(s)", exact.len()));
+    if let Some(k) = verify(exact, salt, &page1, log) {
+        return Ok(k);
+    }
+    log("pass 2/2: sliding 16-char windows (slower, for unusual builds)".into());
+    let all = scan_processes(log, false);
+    log(format!("{} candidate(s)", all.len()));
+    verify(all, salt, &page1, log).ok_or_else(|| {
         "could not find the 16-byte key in QQ memory (is QQ running? try --key-file)".to_string()
     })
 }
@@ -349,4 +427,39 @@ pub fn resolve_key(
     }
     let settings = settings_clear.ok_or("no settings.db, pass --key-file")?;
     extract_key(settings, log)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::crypto;
+    use aes::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+
+    fn ciphertext(page: &mut [u8], pgno: u32, pass: &[u8], salt: &[u8; 16]) {
+        let keys = crypto::derive_keys(pass, salt);
+        // plaintext body (header bytes 0..16 are overwritten on decrypt)
+        let plain = page[16..].to_vec();
+        let iv = [7u8; 16];
+        let ct = cbc::Encryptor::<aes::Aes256>::new((&keys.enc).into(), (&iv).into())
+            .encrypt_padded_vec_mut::<NoPadding>(&plain[..crypto::CIPHER_END - 16]);
+        page[16..crypto::CIPHER_END].copy_from_slice(&ct);
+        page[crypto::CIPHER_END..crypto::IV_END].copy_from_slice(&iv);
+        let mut mac = Hmac::<Sha1>::new_from_slice(&keys.mac).unwrap();
+        mac.update(&page[16..crypto::IV_END]);
+        mac.update(&pgno.to_le_bytes());
+        let tag = mac.finalize().into_bytes();
+        page[crypto::IV_END..crypto::MAC_END].copy_from_slice(&tag);
+    }
+
+    #[test]
+    fn verify_key_accepts_real_page1_layout() {
+        let salt = [3u8; 16];
+        let pass = b"0123456789abcdef";
+        let mut page = vec![0u8; crypto::PAGE];
+        page[16..32].copy_from_slice(b"SQLite format 3\0");
+        ciphertext(&mut page, 1, pass, &salt);
+        assert!(crypto::verify_key(&salt, &page, pass));
+        assert!(!crypto::verify_key(&salt, &page, b"wrong-password1"));
+    }
 }

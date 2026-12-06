@@ -191,6 +191,18 @@ python3 src/qqnt_export.py --input /tmp/dump.tsv --out-dir out --group 123456789
 
 ## 常见问题
 
+### 提取密钥时很慢/CPU 满载？
+
+密钥提取会对内存里的候选字符串逐个做 PBKDF2(4000 轮) 校验，候选多时 CPU 满载是正常的。从 v0.8.1 起：
+- 只扫描持有 `nt_db` 的主 QQ 进程；
+- 先试「长度恰为 16 的字符串」，通常几秒命中，失败才做全量窗口扫描；
+- 每 20 万个候选打印一次进度。
+
+如果提示 0 个候选，多半是 `kernel.yama.ptrace_scope=1`（Ubuntu 默认）阻止读取 QQ 内存，可
+`sudo sysctl -w kernel.yama.ptrace_scope=0` 后重试；若已成功提取过一次，可复用 `~/.qqnt-key` 或 `--key-file`。
+
+
+
 **QQ 必须开着吗？**
 取密钥时必须开着（密钥只在内存里）。已有 `~/.qqnt-key` 时 QQ 可以关着导出，此时脚本直接拷贝文件、不做暂停。
 

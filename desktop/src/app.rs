@@ -1014,19 +1014,6 @@ impl App {
                     origin + egui::vec2(0.0, offsets[idx]),
                     egui::vec2(width, heights[idx]),
                 );
-                let resp = ui.interact(rect, ui.id().with(("row", idx)), egui::Sense::click());
-                if resp.clicked() {
-                    clicked = Some(row.mi);
-                }
-                let is_sel = selected == Some(row.mi);
-                if is_sel || resp.hovered() {
-                    let alpha = if is_sel { 56 } else { 26 };
-                    ui.painter().rect_filled(
-                        rect,
-                        2.0,
-                        egui::Color32::from_rgba_unmultiplied(80, 120, 170, alpha),
-                    );
-                }
                 ui.scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(rect.shrink2(egui::vec2(4.0, 2.0)))
@@ -1064,6 +1051,19 @@ impl App {
                         }
                     },
                 );
+                let resp = ui.interact(rect, ui.id().with(("row", idx)), egui::Sense::click());
+                if resp.clicked() {
+                    clicked = Some(row.mi);
+                }
+                let is_sel = selected == Some(row.mi);
+                if is_sel || resp.hovered() {
+                    let alpha = if is_sel { 56 } else { 26 };
+                    ui.painter().rect_filled(
+                        rect,
+                        2.0,
+                        egui::Color32::from_rgba_unmultiplied(80, 120, 170, alpha),
+                    );
+                }
                 idx += 1;
             }
         });
@@ -1372,6 +1372,24 @@ impl App {
                         .small()
                         .weak(),
                 );
+            }
+            if p.kind == "forward" || p.kind == "forward_old" {
+                let lines = crate::model::forward_lines(p);
+                if !lines.is_empty() {
+                    let title = if en {
+                        format!("Forwarded messages ({})", lines.len())
+                    } else {
+                        format!("转发内容（{} 条）", lines.len())
+                    };
+                    egui::CollapsingHeader::new(title)
+                        .id_salt(("fwd", m.ts, p.kind.as_str()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for line in &lines {
+                                ui.label(egui::RichText::new(line).small());
+                            }
+                        });
+                }
             }
             if let Some(raw) = &p.raw {
                 let text = raw_text(raw);

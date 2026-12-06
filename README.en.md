@@ -229,6 +229,18 @@ Everything runs locally. No network access, no login, no third-party service.
 
 ## FAQ
 
+### Key extraction is slow / CPU is maxed out
+
+Extraction verifies every candidate string in memory with PBKDF2 (4000 rounds); high CPU is expected.
+Since v0.8.1 it scans only the main QQ process holding `nt_db`, tries exactly-16-character strings first
+(usually a few seconds), falls back to full sliding windows, and logs progress every 200k candidates.
+
+If it reports 0 candidates, `kernel.yama.ptrace_scope=1` (Ubuntu default) is probably blocking
+`/proc/<pid>/mem`; run `sudo sysctl -w kernel.yama.ptrace_scope=0` and retry. Once extracted, reuse
+`~/.qqnt-key` or pass `--key-file`.
+
+
+
 **Does QQ need to be running?**
 For key recovery, yes (the key only exists in memory). For exporting with an
 existing `~/.qqnt-key`, QQ can be closed — the script then copies the files

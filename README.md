@@ -34,6 +34,11 @@
 - 设置与快捷键：主题（跟随/浅/深）、界面缩放、`Ctrl+F` 搜索、`Ctrl+↑/↓` 命中跳转、`Esc` 关闭、`F5` 重新加载、`Ctrl+E` 导出。
 - 统计：每日/类型/发言人排行/活跃时段热力条。
 
+## Windows / macOS
+
+- **Windows 10/11**：下载 `qqnt-desktop-<ver>-windows-x86_64.zip` 解压即用，或 `...-setup.exe` 安装；首次运行 SmartScreen 可能提示，选择「更多信息 → 仍要运行」。本项目不做代码签名。
+- **macOS**：暂无预编译包；`cd desktop && cargo build --release` 自行构建（`QQNT_*` 路径探测支持 macOS 的 QQ 数据目录）。
+
 ## 已知限制
 
 - SILK 语音（`.silk`）需要专用解码器；当前版本提供「用系统程序打开」，不内置转码。

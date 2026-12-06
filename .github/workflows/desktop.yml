@@ -183,11 +183,23 @@ jobs:
               for f in "$d"/*-setup.exe; do [ -f "$f" ] && cp "$f" out/; done
             elif [ -f "$d/qqnt-desktop" ]; then
               arch=${name#qqnt-desktop-}
+              # GitHub Actions artifacts drop the executable bit.
+              chmod +x "$d/qqnt-desktop"
               (cd "$d" && tar czf "$PWD/../../out/qqnt-desktop-${VERSION}-${arch}.tar.gz" .)
             fi
           done
-          for f in artifacts/*/*.deb artifacts/*/*.AppImage; do
-            [ -f "$f" ] && cp "$f" out/
+          for f in artifacts/*/*.AppImage; do
+            [ -f "$f" ] || continue
+            cp "$f" out/
+            chmod +x "out/$(basename "$f")"
+          done
+          for f in artifacts/*/*.deb; do
+            [ -f "$f" ] || continue
+            work=$(mktemp -d)
+            dpkg-deb -R "$f" "$work"
+            chmod +x "$work/usr/bin/qqnt-desktop" 2>/dev/null || true
+            dpkg-deb -b "$work" "out/$(basename "$f")" >/dev/null
+            rm -rf "$work"
           done
           cd out
           sha256sum * > SHA256SUMS

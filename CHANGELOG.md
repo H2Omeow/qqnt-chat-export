@@ -3,6 +3,12 @@
 本项目遵循语义化版本。发布在 [Releases](https://github.com/H2Omeow/qqnt-chat-export/releases)，
 每个标签都会在 4 种原生 runner（Linux/Windows × x86_64/aarch64）上重新构建并附带 SHA256SUMS。
 
+## v0.8.2
+
+- 打包修复：GitHub Actions 的 artifact 会丢失可执行位，导致 tar.gz/AppImage 里的 `qqnt-desktop`
+  没有执行权限（需要手动 `chmod +x`）。发布流程现在会在打包前恢复可执行位，并重建 `.deb`
+  以确保 `/usr/bin/qqnt-desktop` 可执行。
+
 ## v0.8.1
 
 - 密钥提取提速与可观测性：

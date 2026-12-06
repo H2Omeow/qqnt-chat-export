@@ -53,6 +53,24 @@ and on data that already sits on your own disk.
   Debian 12+); ARM64 builds require glibc >= 2.39. On other distributions build
   from source with `cargo build --release`.
 
+## Download and install (prebuilt)
+
+Grab the file for your platform from
+[Releases](https://github.com/H2Omeow/qqnt-chat-export/releases):
+
+| Platform | File | How |
+| --- | --- | --- |
+| Linux x86_64 | `qqnt-desktop-<ver>-linux-x86_64.tar.gz` | `tar xzf … && ./qqnt-desktop` (glibc >= 2.35) |
+| Linux x86_64 | `qqnt-desktop_<ver>_amd64.deb` | `sudo apt install ./qqnt-desktop_<ver>_amd64.deb` |
+| Linux x86_64 | `qqnt-desktop-<ver>-x86_64.AppImage` | `chmod +x … && ./…` |
+| Linux arm64 | `qqnt-desktop-<ver>-linux-aarch64.tar.gz` | same as tar.gz (glibc >= 2.39) |
+| Windows x86_64 | `qqnt-desktop-<ver>-windows-x86_64-setup.exe` | double-click (per-user, no admin) |
+| Windows x86_64 / arm64 | `qqnt-desktop-<ver>-windows-<arch>.zip` | unzip, run `qqnt-desktop.exe` |
+| Verify | `SHA256SUMS` | `sha256sum -c SHA256SUMS` |
+
+> The Windows installer is unsigned, so SmartScreen may warn; choose
+> "More info -> Run anyway".
+
 ## Quick start
 
 ```bash

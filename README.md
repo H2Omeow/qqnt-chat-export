@@ -33,6 +33,22 @@
 - 官方 Linux x86_64 预编译二进制要求 glibc ≥ 2.35（Ubuntu 22.04+ / Debian 12+）；ARM64 为 glibc ≥ 2.39。其他发行版请自行 `cargo build --release`。
 - 磁盘：按你的数据库实际大小估算——Rust 版采用流式解密（直接读加密库、边读边重放 WAL、只写明文副本），临时峰值约等于数据库总大小（例如 2 GB 的 `nt_msg.db` 峰值约 2 GB），准备数据前会按实际大小检查剩余空间；GUI 里有「清理临时文件」按钮。
 
+## 下载与安装（预编译）
+
+不想自己编译的话，从 [Releases](https://github.com/H2Omeow/qqnt-chat-export/releases) 下载对应平台的文件：
+
+| 平台 | 文件 | 用法 |
+| --- | --- | --- |
+| Linux x86_64 | `qqnt-desktop-<ver>-linux-x86_64.tar.gz` | `tar xzf … && ./qqnt-desktop`（glibc ≥ 2.35） |
+| Linux x86_64 | `qqnt-desktop_<ver>_amd64.deb` | `sudo apt install ./qqnt-desktop_<ver>_amd64.deb` |
+| Linux x86_64 | `qqnt-desktop-<ver>-x86_64.AppImage` | `chmod +x … && ./…` |
+| Linux arm64 | `qqnt-desktop-<ver>-linux-aarch64.tar.gz` | 同上（glibc ≥ 2.39） |
+| Windows x86_64 | `qqnt-desktop-<ver>-windows-x86_64-setup.exe` | 双击安装（per-user，免管理员） |
+| Windows x86_64 / arm64 | `qqnt-desktop-<ver>-windows-<arch>.zip` | 解压后运行 `qqnt-desktop.exe` |
+| 校验 | `SHA256SUMS` | `sha256sum -c SHA256SUMS` |
+
+> Windows 安装包未做代码签名，SmartScreen 可能提示「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」即可。
+
 ## 快速开始（Python 版）
 
 ```bash

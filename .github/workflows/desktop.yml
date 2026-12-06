@@ -226,7 +226,15 @@ jobs:
 
           header = f"""# QQNT 聊天记录导出 {ref}
 
-          > 本页正文是仓库 README 的发布快照；下载资产见页面底部，完整说明/更新记录/安全边界见仓库。
+          > 本页正文是仓库 README 的发布快照；完整说明、更新记录与安全边界见仓库。
+
+          | 平台 | 下载资产（本页底部） |
+          | --- | --- |
+          | Linux x86_64 (glibc >= 2.35) | `.tar.gz` / `.AppImage` / `.deb` |
+          | Linux aarch64 (glibc >= 2.39) | `.tar.gz` |
+          | Windows x86_64 | `.zip` / `-setup.exe` |
+          | Windows arm64 | `.zip` |
+          | 校验 | `SHA256SUMS` |
 
           """
           open("release-body.md", "w", encoding="utf-8").write(header + text)

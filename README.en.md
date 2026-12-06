@@ -227,6 +227,27 @@ in [`docs/FORMAT.md`](docs/FORMAT.md).
 
 Everything runs locally. No network access, no login, no third-party service.
 
+
+## Voice (SILK → WAV)
+
+QQ voice clips are Tencent SILK v3 (`\x02#!SILK_V3`), not standard AMR. The message
+inspector's **▶ Play** button converts them to 24 kHz WAV with an external
+`silk_v3_decoder` and hands the WAV to the system player:
+
+```bash
+git clone https://github.com/kn007/silk-v3-decoder
+cd silk-v3-decoder/silk && make && sudo cp silk_v3_decoder /usr/local/bin/
+```
+
+WAV/MP3/OGG/FLAC clips open directly. Cache: `~/.cache/qqnt-desktop/voice/`.
+
+## Incremental decryption
+
+`decrypt_state.json` in the work directory records the source size and the WAL
+offset already applied. When QQ appends new WAL frames only those frames are
+decrypted and written in place; if the database is checkpointed/rewritten the
+tool falls back to a full decrypt automatically.
+
 ## FAQ
 
 ### Key extraction is slow / CPU is maxed out

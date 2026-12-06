@@ -1755,6 +1755,41 @@ impl App {
         }
     }
 
+    fn play_voice(&mut self, p: &Part) {
+        let src = p
+            .local
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| p.md5.as_ref().and_then(|m| self.media.as_ref()?.resolve(m)))
+            .or_else(|| {
+                p.name
+                    .as_ref()
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_file())
+            });
+        let Some(src) = src else {
+            self.push_log("voice file not found locally".to_string());
+            return;
+        };
+        let cache = dirs::cache_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("qqnt-desktop/voice");
+        let mut msgs: Vec<String> = Vec::new();
+        let res = crate::voice::play(&src, &cache, &mut |m| msgs.push(m));
+        for m in msgs {
+            self.push_log(m);
+        }
+        match res {
+            Ok(()) => self.status = "voice: opened".into(),
+            Err(e) => {
+                self.status = format!("voice: {e}");
+                self.push_log(format!("voice error: {e}"));
+            }
+        }
+    }
+
     fn open_part(&mut self, p: &Part) {
         let mut path: Option<PathBuf> = None;
         if let Some(rel) = &p.rel {
@@ -1919,7 +1954,7 @@ fn video_thumbnail(path: &std::path::Path, md5: &str) -> Option<std::path::PathB
 }
 
 /// Open a file or folder with the platform's default handler.
-fn open_path(p: &std::path::Path) -> Result<(), String> {
+pub(crate) fn open_path(p: &std::path::Path) -> Result<(), String> {
     use std::process::Command;
     #[cfg(target_os = "linux")]
     let mut cmd = Command::new("xdg-open");
@@ -2080,10 +2115,30 @@ impl App {
                     }
                 } else if p.kind == "voice" || p.kind == "video" || p.kind == "file" {
                     ui.label(&p.text);
-                } else if p.kind == "face" {
-                    if let Some(img) = self.media.as_ref().and_then(|m| m.resolve_face(&p.text)) {
+                    if p.kind == "voice"
+                        && ui
+                            .small_button(tr(en, "▶ 播放", "play"))
+                            .on_hover_text(tr(
+                                en,
+                                "SILK 需 silk_v3_decoder 转 WAV；其它格式交给系统播放器",
+                                "SILK needs silk_v3_decoder; other formats use the system player",
+                            ))
+                            .clicked()
+                    {
+                        self.play_voice(p);
+                    }
+                } else if p.kind == "face" || p.kind == "sticker" {
+                    let resolved = self.media.as_ref().and_then(|m| {
+                        if p.kind == "sticker" {
+                            m.resolve_sticker(&p.text)
+                        } else {
+                            m.resolve_face(&p.text)
+                        }
+                    });
+                    if let Some(img) = resolved {
                         if let Ok(im) = image::open(&img) {
-                            let im = im.thumbnail(96, 96);
+                            let side = if p.kind == "sticker" { 128 } else { 96 };
+                            let im = im.thumbnail(side, side);
                             let rgba = im.to_rgba8();
                             let size = [rgba.width() as usize, rgba.height() as usize];
                             let color =

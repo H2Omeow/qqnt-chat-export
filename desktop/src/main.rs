@@ -11,6 +11,7 @@ mod media;
 mod model;
 mod repair;
 mod state;
+mod voice;
 mod wire;
 
 use crate::model::Stats;

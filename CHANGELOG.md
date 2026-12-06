@@ -3,6 +3,13 @@
 本项目遵循语义化版本。发布在 [Releases](https://github.com/H2Omeow/qqnt-chat-export/releases)，
 每个标签都会在 4 种原生 runner（Linux/Windows × x86_64/aarch64）上重新构建并附带 SHA256SUMS。
 
+## v1.2.0
+
+- **语音播放**：消息详情新增「▶ 播放」，把腾讯 SILK v3 语音用外部 `silk_v3_decoder` 转成 24 kHz WAV 并交给系统播放器；WAV/MP3/OGG/FLAC 直接打开；缓存 `~/.cache/qqnt-desktop/voice/`。
+- **增量解密**：记录 `decrypt_state.json`（源库长度 + 已应用 WAL 偏移），QQ 追加 WAL 时只解密新帧写回明文库，避免每次全量 2 GB；源库被改写/checkpoint 时自动回退全量。
+- **表情包渲染**：系统表情名贴纸直接渲染为 128px 图片（找不到本地资源时回退文字）。
+- 文档：新增 `docs/WINDOWS.md`（实机验证清单、UAC 提权取密钥）与 `docs/SIGNING.md`（Authenticode/codesign/公证与 SHA256SUMS 校验）。
+
 ## v1.1.0
 
 - **多账号切换**：检测到多个 `nt_qq_*` 数据目录时，顶栏提供下拉切换。

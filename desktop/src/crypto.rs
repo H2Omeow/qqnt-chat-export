@@ -395,6 +395,136 @@ pub fn read_page(path: &Path, pgno: u64) -> Result<Vec<u8>, String> {
     Ok(page)
 }
 
+/// Result of applying newly appended WAL frames to an already decrypted file.
+pub struct WalApplied {
+    pub frames: usize,
+    /// Byte offset in the WAL just past the last committed frame.
+    pub wal_offset: u64,
+    pub db_size: u32,
+}
+
+/// Apply only the frames that were appended to the WAL after `from_wal_offset`.
+///
+/// The plaintext database passed in must be the result of a previous full
+/// decryption of the same encrypted source, and `src` must not have changed.
+pub fn apply_wal_incremental(
+    plain: &Path,
+    src: &Path,
+    wal_path: &Path,
+    from_wal_offset: u64,
+    header_len: usize,
+    pass: &[u8],
+    params: Params,
+) -> Result<WalApplied, String> {
+    let meta = std::fs::metadata(wal_path).map_err(|e| e.to_string())?;
+    if meta.len() < 32 {
+        return Ok(WalApplied {
+            frames: 0,
+            wal_offset: 32,
+            db_size: 0,
+        });
+    }
+    let mut salt = [0u8; 16];
+    {
+        let mut f = std::fs::File::open(src).map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(header_len as u64))
+            .map_err(|e| e.to_string())?;
+        f.read_exact(&mut salt).map_err(|e| e.to_string())?;
+    }
+    let keys = derive_keys_with(pass, &salt, params.kdf_iter);
+
+    let mut wal = std::io::BufReader::with_capacity(
+        4 << 20,
+        std::fs::File::open(wal_path).map_err(|e| e.to_string())?,
+    );
+    let mut header = [0u8; 32];
+    wal.read_exact(&mut header).map_err(|e| e.to_string())?;
+    if header[0] != 0x37 || header[1] != 0x7f || header[2] != 0x06 {
+        return Err("wal: bad magic".into());
+    }
+    let big_endian = header[3] == 0x83;
+    let rd = |b: &[u8], off: usize| u32::from_be_bytes(b[off..off + 4].try_into().unwrap());
+    let page_size = {
+        let v = rd(&header, 8) as usize;
+        if v == 0 {
+            PAGE
+        } else {
+            v
+        }
+    };
+    if page_size != PAGE {
+        return Err(format!("wal: unsupported page size {page_size}"));
+    }
+    let salt1 = rd(&header, 16);
+    let salt2 = rd(&header, 20);
+    let mut state = (rd(&header, 24), rd(&header, 28));
+
+    let mut out = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(plain)
+        .map_err(|e| e.to_string())?;
+    let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut applied = 0usize;
+    let mut db_size = 0u32;
+    let mut last_commit_end = 32u64;
+    let mut offset = 32u64;
+    loop {
+        let mut fh = [0u8; 24];
+        if wal.read_exact(&mut fh).is_err() {
+            break;
+        }
+        let pgno = rd(&fh, 0);
+        let dbsz = rd(&fh, 4);
+        let fs1 = rd(&fh, 8);
+        let fs2 = rd(&fh, 12);
+        let fc1 = rd(&fh, 16);
+        let fc2 = rd(&fh, 20);
+        let mut page = vec![0u8; page_size];
+        if wal.read_exact(&mut page).is_err() {
+            break;
+        }
+        if fs1 != salt1 || fs2 != salt2 {
+            break;
+        }
+        let mut ck = wal_checksum(&fh[..8], state, big_endian);
+        ck = wal_checksum(&page, ck, big_endian);
+        if ck != (fc1, fc2) {
+            break;
+        }
+        state = ck;
+        offset += 24 + page_size as u64;
+        if offset <= from_wal_offset {
+            // Frame was already applied by an earlier run.
+            continue;
+        }
+        pending.push((pgno, page));
+        if dbsz != 0 {
+            for (p, pd) in pending.drain(..) {
+                let start = (p as u64 - 1) * PAGE as u64;
+                out.seek(SeekFrom::Start(start))
+                    .map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut out, &decrypt_page_with(&pd, p, &keys, params)?)
+                    .map_err(|e| e.to_string())?;
+                applied += 1;
+            }
+            db_size = dbsz;
+            last_commit_end = offset;
+        }
+    }
+    if db_size > 0 {
+        let need = db_size as u64 * PAGE as u64;
+        if out.metadata().map(|m| m.len()).unwrap_or(0) < need {
+            out.set_len(need).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(WalApplied {
+        frames: applied,
+        wal_offset: last_commit_end,
+        db_size,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +658,84 @@ mod tests {
         assert_eq!(&plain[PAGE..PAGE + CIPHER_END], &p2b[..CIPHER_END]);
         assert_eq!(&plain[2 * PAGE..2 * PAGE + CIPHER_END], &p3[..CIPHER_END]);
         assert_eq!(&plain[3 * PAGE..3 * PAGE + CIPHER_END], &p4[..CIPHER_END]);
+        for p in [&db_path, &wal_path, &out_path] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn apply_wal_incremental_updates_only_new_frames() {
+        let pass = b"abcdefgh12345678";
+        let salt = [0x71u8; 16];
+        let keys = derive_keys(pass, &salt);
+        let iv = |p: u32| {
+            let mut v = [0u8; 16];
+            v[..4].copy_from_slice(&p.to_be_bytes());
+            v
+        };
+        let mk = |fill: u8| {
+            let mut p = vec![0u8; PAGE];
+            p[..16].copy_from_slice(b"SQLite format 3\0");
+            for b in p.iter_mut().take(CIPHER_END).skip(16) {
+                *b = fill;
+            }
+            p
+        };
+        let p1 = mk(0x21);
+        let p2 = mk(0x22);
+        let mut db = vec![0u8; 1024];
+        db.extend_from_slice(&encrypt_page(&p1, 1, &keys, &iv(1), &salt));
+        db.extend_from_slice(&encrypt_page(&p2, 2, &keys, &iv(2), &salt));
+        let db_path = tmp_path("inc-db");
+        let wal_path = tmp_path("inc-wal");
+        let out_path = tmp_path("inc-out");
+        std::fs::write(&db_path, &db).unwrap();
+        let empty_wal = build_wal(&[], &salt);
+        std::fs::write(&wal_path, &empty_wal).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        decrypt_db_with_wal(
+            &db_path,
+            &wal_path,
+            &out_path,
+            1024,
+            pass,
+            Params::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        // A new committed transaction replaces page 2.
+        let p2b = mk(0x99);
+        let f2 = encrypt_page(&p2b, 2, &keys, &iv(2), &salt);
+        let wal2 = build_wal(&[(2, &f2, 2)], &salt);
+        std::fs::write(&wal_path, &wal2).unwrap();
+        let res = apply_wal_incremental(
+            &out_path,
+            &db_path,
+            &wal_path,
+            32,
+            1024,
+            pass,
+            Params::default(),
+        )
+        .unwrap();
+        assert_eq!(res.frames, 1);
+        assert_eq!(res.wal_offset, 32 + 24 + PAGE as u64);
+        let plain = std::fs::read(&out_path).unwrap();
+        assert_eq!(&plain[PAGE..PAGE + CIPHER_END], &p2b[..CIPHER_END]);
+        assert_eq!(&plain[..16], b"SQLite format 3\0");
+        // Re-applying from the recorded offset is a no-op.
+        let res2 = apply_wal_incremental(
+            &out_path,
+            &db_path,
+            &wal_path,
+            res.wal_offset,
+            1024,
+            pass,
+            Params::default(),
+        )
+        .unwrap();
+        assert_eq!(res2.frames, 0);
         for p in [&db_path, &wal_path, &out_path] {
             let _ = std::fs::remove_file(p);
         }

@@ -70,6 +70,28 @@ impl MediaIndex {
         self.emoji.get(id).cloned()
     }
 
+    /// Resolve a marketface/sticker part: QQ's "sticker" messages carry the
+    /// same `[name]` namespace as system emoji, only rendered larger.
+    pub fn resolve_sticker(&self, text: &str) -> Option<PathBuf> {
+        let inner = text.strip_prefix("[表情包]").unwrap_or(text);
+        let name = inner
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim();
+        let name = if name.starts_with('/') {
+            name.to_string()
+        } else {
+            format!("/{name}")
+        };
+        if let Some(id) = self.emoji_names.get(&name) {
+            if let Some(p) = self.emoji.get(id) {
+                return Some(p.clone());
+            }
+        }
+        self.resolve_face(text)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }

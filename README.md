@@ -36,16 +36,17 @@
 
 ## Windows / macOS
 
-- **Windows 10/11**：下载 `qqnt-desktop-<ver>-windows-x86_64.zip` 解压即用，或 `...-setup.exe` 安装；首次运行 SmartScreen 可能提示，选择「更多信息 → 仍要运行」。本项目不做代码签名。
+- **Windows 10/11**：下载 `qqnt-desktop-<ver>-windows-x86_64.zip` 解压即用，或 `...-setup.exe` 安装；首次运行 SmartScreen 可能提示，选择「更多信息 → 仍要运行」。实机步骤与验证清单见 [`docs/WINDOWS.md`](docs/WINDOWS.md)，签名说明见 [`docs/SIGNING.md`](docs/SIGNING.md)。
 - **macOS**：暂无预编译包（CI 的 macOS runner 在当前账号下无法启动）；`cd desktop && cargo build --release` 自行构建，若 Gatekeeper 拦截可 `xattr -dr com.apple.quarantine qqnt-desktop`。
 
 ## 已知限制
 
-- SILK 语音（`.silk`）需要专用解码器；当前版本提供「用系统程序打开」，不内置转码。
+- **SILK 语音**：QQ 的声音文件是腾讯 SILK v3（扩展名常为 `.amr`），需要 `silk_v3_decoder` 转 WAV；本程序会自动找 `PATH` 里的 `silk_v3_decoder`，转好 24 kHz 单声道 WAV 后交给系统播放器。未安装时给出提示（见下文「语音」）。
 - 预编译包未做 Windows 代码签名，SmartScreen 会提示；macOS 暂无预编译包（可 `cargo build --release` 自建）。
 - 数据库索引损坏时可用 `--cli --repair-index` 重建明文库（不可恢复真正损坏的表页，会跳过）。
 - 解密参数自探测覆盖 `kdf_iter` 与 HMAC 算法；页面大小仍固定 4096（QQNT 常见取值）。
-- 增量解密暂以「明文库 mtime/size 复用」实现；QQ 升级后的参数差异目前通过设置页展示参数、报错提示排查。
+- **增量解密**：解密状态记录在 `工作目录/decrypt_state.json`（源库大小 + 已应用到的 WAL 偏移）。QQ 追加新 WAL 后只解密新增帧并写回明文库；库被 checkpoint/重写时自动回退到全量解密。
+- 表情包：系统表情名（能在 `words.json` 里找到的）直接渲染为图片；表情商店里没有本地资源的贴纸回退为文字。
 
 ## 环境要求
 
@@ -102,7 +103,7 @@ QQ_ROOT=~/.config/QQ ./qqnt-export.sh 123456789 2026-12-03
 - 内存取密钥（Linux 读 `/proc/<pid>/mem`，Windows 用 `ReadProcessMemory`）；
 - **群 + 好友**会话列表、日期范围、搜索框、每日/类型/发言统计，一键导出 **TXT / JSON / HTML / CSV**，并把媒体打包成 `media.zip`；
 - **搜索与跳转**：虚拟滚动长列表、命中黄色高亮与 `▲/▼` 跳转、侧栏按天跳到某日、回复消息「跳到原消息」；
-- 消息详情可「打开」图片/语音/视频/文件或定位所在目录，并可展开**原始数据**（JSON/XML/hex）；
+- 消息详情可「▶ 播放」语音（SILK→WAV）、「打开」图片/视频/文件或定位所在目录，并可展开**原始数据**（JSON/XML/hex）；
 - **媒体导出**：图片/语音/视频/文件按 `nt_data` 里的 md5 找本地文件，复制到 `media/` 并在 HTML 里内嵌显示（找不到的只留文件名）；
 - **图片预览**：消息列表直接显示内联缩略图（v0.5.1+），点击消息可在右侧面板看大图；
 - **会话列表**：头像圆标 + 最后一条消息预览（v0.6.0+）；
@@ -210,6 +211,19 @@ python3 src/qqnt_export.py --input /tmp/dump.tsv --out-dir out --group 123456789
 ```
 
 表结构、1024 字节头、`40800` protobuf 字段见 [`docs/FORMAT.md`](docs/FORMAT.md)。
+
+## 语音（SILK → WAV）
+
+QQ 的语音是腾讯 SILK v3（文件头 `\x02#!SILK_V3`），不是标准 AMR。播放需要 `silk_v3_decoder`：
+
+```bash
+git clone https://github.com/kn007/silk-v3-decoder
+cd silk-v3-decoder/silk && make
+# 把生成的 silk_v3_decoder 放进 PATH（或软链到 ~/.local/bin）
+sudo cp silk_v3_decoder /usr/local/bin/
+```
+
+安装后在消息详情点「▶ 播放」：程序调用 `silk_v3_decoder <in> <pcm> -Fs_API 24000` → 写 24 kHz 单声道 WAV 到缓存 → 用系统播放器打开。缓存目录：`~/.cache/qqnt-desktop/voice/`。未安装时按钮会提示安装方法，语音文件仍可用「打开」。
 
 ## 常见问题
 

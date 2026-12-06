@@ -233,6 +233,35 @@ pub fn strip_settings(db_dir: &Path, work: &Path) -> Result<PathBuf, String> {
 
 // ---------------------------------------------------------------- decrypt
 
+/// Bookkeeping for incremental decryption: how far the WAL was applied.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+struct DecState {
+    entries: std::collections::HashMap<String, DecEntry>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+struct DecEntry {
+    src_len: u64,
+    wal_offset: u64,
+}
+
+fn state_path(work: &Path) -> PathBuf {
+    work.join("decrypt_state.json")
+}
+
+fn load_state(work: &Path) -> DecState {
+    std::fs::read_to_string(state_path(work))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(work: &Path, st: &DecState) {
+    if let Ok(s) = serde_json::to_string_pretty(st) {
+        let _ = std::fs::write(state_path(work), s);
+    }
+}
+
 /// Stream-decrypt `db_dir` into `work`, overlaying committed WAL frames on the fly.
 /// Peak disk is one decrypted database set: no stripped copies and no 2 GB snapshot.
 pub fn decrypt_direct(
@@ -276,7 +305,51 @@ pub fn decrypt_direct(
             continue;
         }
         let dst = work.join(format!("{}.plain.db", label));
-        // Reuse a plaintext copy that is at least as new as the source and WAL.
+        let mut state = load_state(work);
+        let src_len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        if dst.exists() {
+            if let Some(e) = state.entries.get(label).cloned() {
+                if e.src_len == src_len && e.wal_offset == wal_len {
+                    log(format!("reuse decrypted {}", label));
+                    outs.push(dst);
+                    continue;
+                }
+                if e.src_len == src_len && wal_len > e.wal_offset && wal_len >= 32 {
+                    match crypto::apply_wal_incremental(
+                        &dst,
+                        &src,
+                        &wal,
+                        e.wal_offset,
+                        NT_HEADER as usize,
+                        pass,
+                        params,
+                    ) {
+                        Ok(res) => {
+                            log(format!(
+                                "applied {} new WAL frame(s) to {} (db now {} pages)",
+                                res.frames, label, res.db_size
+                            ));
+                            state.entries.insert(
+                                label.to_string(),
+                                DecEntry {
+                                    src_len,
+                                    wal_offset: res.wal_offset,
+                                },
+                            );
+                            save_state(work, &state);
+                            outs.push(dst);
+                            continue;
+                        }
+                        Err(err) => log(format!(
+                            "incremental WAL apply failed for {}: {}; doing a full decrypt",
+                            label, err
+                        )),
+                    }
+                }
+            }
+        }
+        // Legacy fallback: reuse a plaintext copy that looks up to date.
         if let (Ok(m), Ok(md), Ok(mw)) = (
             std::fs::metadata(&dst),
             std::fs::metadata(&src),
@@ -324,6 +397,14 @@ pub fn decrypt_direct(
             crate::export::human_bytes(bytes),
             t0.elapsed().as_secs_f64()
         ));
+        state.entries.insert(
+            label.to_string(),
+            DecEntry {
+                src_len,
+                wal_offset: wal_len,
+            },
+        );
+        save_state(work, &state);
         outs.push(dst);
     }
     drop(guard);

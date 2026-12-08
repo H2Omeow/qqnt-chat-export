@@ -270,6 +270,26 @@ pub fn decrypt_direct(
     pass: &[u8],
     log: &mut dyn FnMut(String),
 ) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    decrypt_direct_with(db_dir, work, pass, log, true)
+}
+
+/// Incremental decryption that never suspends QQ (used by watch mode).
+pub fn decrypt_direct_live(
+    db_dir: &Path,
+    work: &Path,
+    pass: &[u8],
+    log: &mut dyn FnMut(String),
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    decrypt_direct_with(db_dir, work, pass, log, false)
+}
+
+fn decrypt_direct_with(
+    db_dir: &Path,
+    work: &Path,
+    pass: &[u8],
+    log: &mut dyn FnMut(String),
+    pause_qq: bool,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     // Detect the page-crypto parameters (kdf_iter / HMAC algorithm) on the
     // settings database, so other QQ builds still decrypt.
@@ -286,8 +306,12 @@ pub fn decrypt_direct(
             }
         }
     }
-    let guard = QqPause::new();
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    let guard = if pause_qq {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        Some(QqPause::new())
+    } else {
+        None
+    };
     let mut outs: Vec<PathBuf> = Vec::new();
     for (name, label) in [
         ("nt_msg.db", "nt_msg"),
@@ -409,6 +433,58 @@ pub fn decrypt_direct(
     }
     drop(guard);
     Ok((outs[0].clone(), outs[1].clone(), outs[2].clone()))
+}
+
+
+/// New messages after `after_ts` for a group (or every group when `None`),
+/// ordered by timestamp; used by `--watch` to tail the live database.
+pub fn watch_new(
+    nt_plain: &Path,
+    group_id: Option<i64>,
+    after_ts: i64,
+) -> Result<Vec<(i64, crate::model::Msg)>, String> {
+    let conn = open_ro(nt_plain)?;
+    let cols = "\"40030\",\"40050\",\"40013\",\"40020\",\"40033\",\"40090\",\"40093\",\"40011\",\"40003\",\"40850\",\"40800\"";
+    let (sql, param): (String, Option<i64>) = match group_id {
+        Some(g) => (
+            format!(
+                "SELECT {cols} FROM group_msg_table WHERE \"40030\"=?1 AND \"40050\">?2 ORDER BY \"40050\", \"40003\" LIMIT 500"
+            ),
+            Some(g),
+        ),
+        None => (
+            format!(
+                "SELECT {cols} FROM group_msg_table WHERE \"40050\">?1 ORDER BY \"40050\", \"40003\" LIMIT 500"
+            ),
+            None,
+        ),
+    };
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("watch query: {e}"))?;
+    let mut out = Vec::new();
+    let mut rows = match (param, group_id) {
+        (Some(g), _) => stmt.query(rusqlite::params![g, after_ts]),
+        (None, _) => stmt.query(rusqlite::params![after_ts]),
+    }
+    .map_err(|e| format!("watch run: {e}"))?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let gid: i64 = row.get(0).map_err(|e| e.to_string())?;
+        let body: Vec<u8> = row.get(10).map_err(|e| e.to_string())?;
+        let cols: Vec<String> = (1..=9)
+            .map(|i| match row.get_ref(i) {
+                Ok(rusqlite::types::ValueRef::Text(t)) => String::from_utf8_lossy(t).to_string(),
+                Ok(v) => match v {
+                    rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                    rusqlite::types::ValueRef::Real(f) => f.to_string(),
+                    _ => String::new(),
+                },
+                Err(_) => String::new(),
+            })
+            .collect();
+        if let Some(m) = crate::model::parse_row(&cols, body, None) {
+            out.push((gid, m));
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- queries

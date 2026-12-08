@@ -12,7 +12,7 @@
 
 | 消息列表 | 图片查看器 |
 |---|---|
-| ![](docs/screenshot.png) | ![](docs/screenshots/viewer.png) |
+| ![](docs/screenshot.png) | ![](docs/viewer.png) |
 
 > 截图由内置演示模式生成（`QQNT_DEMO=1 ./qqnt-desktop`），聊天内容为合成数据，不含任何真实记录。
 

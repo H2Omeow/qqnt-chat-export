@@ -191,7 +191,7 @@ fn link_ranges(text: &str) -> Vec<(usize, usize, String)> {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        install_fonts(&cc.egui_ctx);
+        let font_path = install_fonts(&cc.egui_ctx);
         let (tx, rx) = channel();
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let cache = dirs::cache_dir().unwrap_or_else(|| home.join(".cache"));
@@ -291,6 +291,12 @@ impl App {
             app.apply_filter();
             app.stats = Some(Stats::from(&app.messages));
             app.log.push("demo mode: synthetic chats loaded".into());
+        }
+        match &font_path {
+            Some(path) => app.log.push(format!("已加载中文字体：{path}")),
+            None => app.log.push(
+                "未找到中文字体，中文可能显示为方框（可用 QQNT_GUI_FONT 指定字体文件）".into(),
+            ),
         }
         if (demo || !demo) && std::env::var("QQNT_AUTO_CLOUD").is_ok() && !app.messages.is_empty() {
             app.build_cloud();
@@ -2804,42 +2810,83 @@ fn sanitize(s: &str) -> String {
 
 // ------------------------------------------------------------------- fonts
 
-fn windir_font(name: &str) -> Option<String> {
+/// Path of a font inside the Windows font directory.
+fn windir_font(name: &str) -> PathBuf {
     let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    Some(format!("{dir}\\Fonts\\{name}"))
+    PathBuf::from(format!("{dir}\\Fonts\\{name}"))
 }
 
-fn install_fonts(ctx: &egui::Context) {
-    let candidates = [
-        std::env::var("QQNT_GUI_FONT").ok(),
-        Some("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string()),
-        Some("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".to_string()),
-        Some("/usr/share/fonts/truetype/fonts-japanese-gothic.ttf".to_string()),
-        windir_font("msyh.ttc"),
-        windir_font("msyhbd.ttc"),
-        windir_font("simhei.ttf"),
-        windir_font("simsun.ttc"),
-        windir_font("Deng.ttf"),
-        Some("C:/Windows/Fonts/msyh.ttc".to_string()),
-        Some("C:/Windows/Fonts/simhei.ttf".to_string()),
-        Some("C:/Windows/Fonts/simsun.ttc".to_string()),
-    ];
-    for cand in candidates.into_iter().flatten() {
-        let Ok(data) = std::fs::read(&cand) else {
+/// System fonts that can render Chinese, best first.
+///
+/// Only fonts that really carry Han glyphs belong in this list: a Latin-only
+/// family (DejaVu, Liberation, ...) silently turns every Chinese character
+/// into a tofu box, so it must never end up here.
+fn cjk_font_candidates() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(custom) = std::env::var("QQNT_GUI_FONT") {
+        let custom = custom.trim();
+        if !custom.is_empty() {
+            paths.push(PathBuf::from(custom));
+        }
+    }
+    // Linux (Debian/Ubuntu, Arch, Fedora, openSUSE, ...)
+    for path in [
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansSC-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+    ] {
+        paths.push(PathBuf::from(path));
+    }
+    // Windows
+    for name in [
+        "msyh.ttc",
+        "msyhbd.ttc",
+        "simhei.ttf",
+        "simsun.ttc",
+        "Deng.ttf",
+    ] {
+        paths.push(windir_font(name));
+    }
+    // macOS
+    for path in [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+    ] {
+        paths.push(PathBuf::from(path));
+    }
+    paths
+}
+
+/// Install a Chinese-capable font into the egui context.
+///
+/// Returns the path of the font that was loaded, if any.
+fn install_fonts(ctx: &egui::Context) -> Option<String> {
+    for path in cjk_font_candidates() {
+        let Ok(data) = std::fs::read(&path) else {
             continue;
         };
-        let ttf = if data.starts_with(b"ttcf") {
-            match ttc_first_face(&data) {
-                Some(t) => t,
-                None => continue,
-            }
-        } else {
-            data
-        };
+        let index = pick_face_index(&data);
+        // epaint panics on fonts it cannot parse, so screen them out first.
+        if ab_glyph::FontRef::try_from_slice_and_index(&data, index).is_err() {
+            continue;
+        }
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert(
             "cjk".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(ttf)),
+            std::sync::Arc::new(egui::FontData {
+                font: std::borrow::Cow::Owned(data),
+                index,
+                tweak: Default::default(),
+            }),
         );
         fonts
             .families
@@ -2852,76 +2899,185 @@ fn install_fonts(ctx: &egui::Context) {
             .or_default()
             .push("cjk".to_owned());
         ctx.set_fonts(fonts);
-        return;
+        return Some(path.display().to_string());
+    }
+    None
+}
+
+/// Read a big-endian `u16` at `off`.
+fn be_u16(data: &[u8], off: usize) -> Option<u16> {
+    let b = data.get(off..off + 2)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+/// Read a big-endian `u32` at `off`.
+fn be_u32(data: &[u8], off: usize) -> Option<u32> {
+    let b = data.get(off..off + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Number of faces inside a font file (1 for a plain `.ttf`/`.otf`).
+fn face_count(data: &[u8]) -> usize {
+    if data.starts_with(b"ttcf") {
+        be_u32(data, 8).unwrap_or(0) as usize
+    } else {
+        1
     }
 }
 
-/// Extract the first face of a TTC collection into a standalone TTF.
-fn ttc_first_face(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 16 || &data[..4] != b"ttcf" {
+/// Table directory of one face inside a font file.
+///
+/// `face` selects the face of a font collection (`.ttc`/`.otc`); a plain font
+/// file only has face 0.
+fn face_tables(data: &[u8], face: usize) -> Option<Vec<([u8; 4], &[u8])>> {
+    let base = if data.starts_with(b"ttcf") {
+        if face >= face_count(data) {
+            return None;
+        }
+        be_u32(data, 12 + face * 4)? as usize
+    } else {
+        if face != 0 {
+            return None;
+        }
+        0
+    };
+    let num_tables = be_u16(data, base + 4)? as usize;
+    if num_tables == 0 || num_tables > 512 {
         return None;
     }
-    let num_fonts = u32::from_be_bytes(data[8..12].try_into().ok()?) as usize;
-    if num_fonts == 0 {
-        return None;
-    }
-    let off = u32::from_be_bytes(data[12..16].try_into().ok()?) as usize;
-    if off + 12 > data.len() {
-        return None;
-    }
-    let version = data[off..off + 4].to_vec();
-    let num_tables = u16::from_be_bytes(data[off + 4..off + 6].try_into().ok()?) as usize;
-    if num_tables == 0 || (num_tables as u64) > 4096 {
-        return None;
-    }
-    let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut tables = Vec::with_capacity(num_tables);
     for i in 0..num_tables {
-        let r = off + 12 + i * 16;
-        if r + 16 > data.len() {
-            return None;
-        }
-        let tag = data[r..r + 4].to_vec();
-        let t_off = u32::from_be_bytes(data[r + 8..r + 12].try_into().ok()?) as usize;
-        let t_len = u32::from_be_bytes(data[r + 12..r + 16].try_into().ok()?) as usize;
-        if t_off + t_len > data.len() {
-            return None;
-        }
-        records.push((tag, data[t_off..t_off + t_len].to_vec()));
+        let rec = base + 12 + i * 16;
+        let tag = data.get(rec..rec + 4)?;
+        let off = be_u32(data, rec + 8)? as usize;
+        let len = be_u32(data, rec + 12)? as usize;
+        let body = data.get(off..off + len)?;
+        let mut tag4 = [0u8; 4];
+        tag4.copy_from_slice(tag);
+        tables.push((tag4, body));
     }
-    let n = num_tables as u16;
-    let mut max_pow: u16 = 1;
-    while max_pow.saturating_mul(2) <= n {
-        max_pow *= 2;
-    }
-    let search_range = max_pow * 16;
-    let entry_selector = (max_pow.trailing_zeros()) as u16;
-    let range_shift = n - search_range / 16;
+    Some(tables)
+}
 
+/// Family names recorded in the `name` table of one face.
+fn face_names(data: &[u8], face: usize) -> Vec<String> {
+    let Some(tables) = face_tables(data, face) else {
+        return Vec::new();
+    };
+    let Some(name) = tables
+        .iter()
+        .find(|(tag, _)| tag == b"name")
+        .map(|(_, body)| *body)
+    else {
+        return Vec::new();
+    };
+    let Some(count) = be_u16(name, 2) else {
+        return Vec::new();
+    };
+    let Some(str_off) = be_u16(name, 4) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    out.extend_from_slice(&version);
-    out.extend_from_slice(&n.to_be_bytes());
-    out.extend_from_slice(&search_range.to_be_bytes());
-    out.extend_from_slice(&entry_selector.to_be_bytes());
-    out.extend_from_slice(&range_shift.to_be_bytes());
+    for i in 0..count as usize {
+        let rec = 6 + i * 12;
+        let (Some(platform), Some(name_id), Some(len), Some(off)) = (
+            be_u16(name, rec),
+            be_u16(name, rec + 6),
+            be_u16(name, rec + 8),
+            be_u16(name, rec + 10),
+        ) else {
+            continue;
+        };
+        if !matches!(name_id, 1 | 4 | 6 | 16) {
+            continue;
+        }
+        let start = str_off as usize + off as usize;
+        let Some(raw) = name.get(start..start + len as usize) else {
+            continue;
+        };
+        let text = match platform {
+            0 | 3 => decode_utf16(raw),
+            1 => raw.iter().map(|&b| b as char).collect(),
+            _ => continue,
+        };
+        out.push(text);
+    }
+    out
+}
 
-    let mut data_off = 12 + num_tables * 16;
-    let mut offsets = Vec::with_capacity(num_tables);
-    for (_, body) in &records {
-        offsets.push(data_off as u32);
-        data_off += body.len() + (4 - body.len() % 4) % 4;
+/// Decode UTF-16 (surrogate pairs included) into a `String`.
+fn decode_utf16(raw: &[u8]) -> String {
+    let mut units = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_be_bytes(*c));
+    let mut out = String::new();
+    while let Some(unit) = units.next() {
+        let ch = if (0xD800..0xDC00).contains(&unit) {
+            match units.next() {
+                Some(low) if (0xDC00..0xE000).contains(&low) => {
+                    let cp = 0x1_0000 + ((unit as u32 - 0xD800) << 10) + (low as u32 - 0xDC00);
+                    char::from_u32(cp)
+                }
+                _ => None,
+            }
+        } else {
+            char::from_u32(unit as u32)
+        };
+        out.push(ch.unwrap_or('\u{fffd}'));
     }
-    for (i, (tag, body)) in records.iter().enumerate() {
-        out.extend_from_slice(tag);
-        out.extend_from_slice(&0u32.to_be_bytes());
-        out.extend_from_slice(&offsets[i].to_be_bytes());
-        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out
+}
+
+/// Whether `word` appears as a standalone token in a lowercased font name.
+fn has_token(lower: &str, word: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|token| token == word)
+}
+
+/// How well a face fits Simplified Chinese (higher is better, 0 = no match).
+fn face_score(names: &[String]) -> u8 {
+    let mut score = 0u8;
+    for name in names {
+        let lower = name.to_lowercase();
+        if lower.contains("mono") {
+            continue; // monospaced faces look bad for body text
+        }
+        let s = if lower.contains("simplified")
+            || has_token(&lower, "sc")
+            || has_token(&lower, "cn")
+        {
+            3
+        } else if has_token(&lower, "tc") || has_token(&lower, "hk") {
+            2
+        } else if has_token(&lower, "jp") || has_token(&lower, "kr") {
+            1
+        } else if lower.contains("cjk") || lower.contains("han sans") || lower.contains("hansans") {
+            2
+        } else {
+            0
+        };
+        score = score.max(s);
     }
-    for (_, body) in &records {
-        out.extend_from_slice(body);
-        let pad = (4 - body.len() % 4) % 4;
-        out.extend(std::iter::repeat_n(0u8, pad));
+    score
+}
+
+/// Pick the face of a font file that renders Simplified Chinese.
+///
+/// Noto Sans CJK ships one face per region (JP/KR/SC/TC/HK) plus monospaced
+/// variants; using the SC face keeps Chinese characters in their mainland
+/// shapes instead of the Japanese ones.
+fn pick_face_index(data: &[u8]) -> u32 {
+    let mut best: Option<(u32, u8)> = None;
+    for face in 0..face_count(data) {
+        let score = face_score(&face_names(data, face));
+        if score > 0 && best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((face as u32, score));
+        }
     }
-    Some(out)
+    best.map(|(index, _)| index).unwrap_or(0)
 }
 
 fn work_dir_path(s: &str) -> PathBuf {
@@ -3207,14 +3363,73 @@ mod tests {
     }
 
     #[test]
-    fn ttc_extraction_keeps_sfnt_version() {
-        let path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
-        let Ok(data) = std::fs::read(path) else {
-            return;
+    fn face_score_prefers_simplified_chinese() {
+        assert_eq!(super::face_score(&["Noto Sans CJK SC".into()]), 3);
+        assert_eq!(super::face_score(&["Source Han Sans CN".into()]), 3);
+        assert_eq!(super::face_score(&["Noto Sans CJK TC".into()]), 2);
+        assert_eq!(super::face_score(&["Noto Sans CJK JP".into()]), 1);
+        // Monospaced faces are skipped: they look bad for body text.
+        assert_eq!(super::face_score(&["Noto Sans Mono CJK SC".into()]), 0);
+        assert_eq!(super::face_score(&["WenQuanYi Micro Hei".into()]), 0);
+    }
+
+    #[test]
+    fn candidate_fonts_cover_linux_distro_layouts() {
+        let paths: Vec<String> = super::cjk_font_candidates()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        // Arch
+        assert!(paths.iter().any(|p| p.contains("noto-cjk/NotoSansCJK")));
+        // Debian / Ubuntu
+        assert!(paths
+            .iter()
+            .any(|p| p.contains("opentype/noto/NotoSansCJK")));
+        assert!(paths
+            .iter()
+            .any(|p| p.contains("truetype/wqy/wqy-microhei")));
+        // Arch's WenQuanYi layout
+        assert!(paths.iter().any(|p| p.contains("wenquanyi/wqy-microhei")));
+        // Windows / macOS
+        assert!(paths.iter().any(|p| p.contains("msyh.ttc")));
+        assert!(paths.iter().any(|p| p.contains("PingFang.ttc")));
+    }
+
+    /// The font that is actually installed must render Chinese, not tofu boxes.
+    #[test]
+    fn installed_font_rasterizes_chinese() {
+        let ctx = egui::Context::default();
+        let Some(path) = super::install_fonts(&ctx) else {
+            return; // no Chinese font on this machine, nothing to check
         };
-        let ttf = super::ttc_first_face(&data).expect("first face");
-        let off = u32::from_be_bytes(data[12..16].try_into().unwrap()) as usize;
-        assert_eq!(&ttf[..4], &data[off..off + 4]);
-        assert!(ttf[4..6] != [0u8, 0u8]);
+        let _ = ctx.run(Default::default(), |_| {}); // fonts need one frame first
+        assert!(
+            ctx.fonts(|f| f.has_glyph(&egui::FontId::proportional(14.0), '中')),
+            "已安装字体无法渲染中文：{path}"
+        );
+    }
+
+    /// Every candidate font that exists must be able to draw Chinese.
+    ///
+    /// Without this, a Latin-only family sneaking into the candidate list
+    /// turns every Chinese character into a tofu box.
+    #[test]
+    fn candidate_fonts_render_chinese() {
+        use ab_glyph::Font;
+        for path in super::cjk_font_candidates() {
+            let Ok(data) = std::fs::read(&path) else {
+                continue; // not installed on this machine
+            };
+            let index = super::pick_face_index(&data);
+            let Ok(font) = ab_glyph::FontRef::try_from_slice_and_index(&data, index) else {
+                panic!("字体无法解析：{}", path.display());
+            };
+            assert_ne!(
+                font.glyph_id('中').0,
+                0,
+                "字体缺少中文字形：{}",
+                path.display()
+            );
+        }
     }
 }

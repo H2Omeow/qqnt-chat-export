@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 eframe = "0.31"
 egui = "0.31"
+ab_glyph = "0.2"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 pbkdf2 = "0.12"

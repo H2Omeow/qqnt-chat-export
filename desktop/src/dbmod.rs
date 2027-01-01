@@ -435,7 +435,6 @@ fn decrypt_direct_with(
     Ok((outs[0].clone(), outs[1].clone(), outs[2].clone()))
 }
 
-
 /// New messages after `after_ts` for a group (or every group when `None`),
 /// ordered by timestamp; used by `--watch` to tail the live database.
 pub fn watch_new(
@@ -459,7 +458,9 @@ pub fn watch_new(
             None,
         ),
     };
-    let mut stmt = conn.prepare(&sql).map_err(|e| format!("watch query: {e}"))?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("watch query: {e}"))?;
     let mut out = Vec::new();
     let mut rows = match (param, group_id) {
         (Some(g), _) => stmt.query(rusqlite::params![g, after_ts]),

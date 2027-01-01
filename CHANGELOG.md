@@ -3,6 +3,10 @@
 本项目遵循语义化版本。发布在 [Releases](https://github.com/H2Omeow/qqnt-chat-export/releases)，
 每个标签都会在 4 种原生 runner（Linux/Windows × x86_64/aarch64）上重新构建并附带 SHA256SUMS。
 
+## 未发布
+
+- **修复中文显示为方框**：桌面端原先只在 Debian/Ubuntu 的字体路径下找中文字体，Arch/Fedora 等发行版下完全找不到，egui 默认字体没有汉字字形，于是整屏中文都是「豆腐块」。现在按发行版枚举候选路径（Noto Sans CJK、文泉驿、Source Han Sans、Windows 微软雅黑/黑体、macOS 苹方），并从字体集合里挑出简体中文（SC）那一份字面，避免用日文字形；找不到时会在日志里提示，并可用 `QQNT_GUI_FONT` 指定字体文件。
+
 ## v1.2.0
 
 - **语音播放**：消息详情新增「▶ 播放」，把腾讯 SILK v3 语音用外部 `silk_v3_decoder` 转成 24 kHz WAV 并交给系统播放器；WAV/MP3/OGG/FLAC 直接打开；缓存 `~/.cache/qqnt-desktop/voice/`。
